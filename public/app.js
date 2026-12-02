@@ -359,7 +359,9 @@ async function loadProfile(username) {
     ${state.me.isAdmin ? '<button class="ghost" data-go="admin">🛡️ Admin</button>' : ''}
     <button class="ghost" id="edit-bio">Edit bio</button>
     <button class="ghost" id="logout">Log out</button>
-    <button class="ghost danger" id="delete-account">Delete account</button>` : '';
+    <button class="ghost danger" id="delete-account">Delete account</button>`
+    : state.me.isAdmin ? `<div class="admin-bar" data-uid="${u.id}" data-name="${esc(u.username)}">
+        <span class="admin-label">🛡️ Admin</span>${adminButtons(u)}</div>` : '';
   const likes = videos.reduce((n, v) => n + v.likes, 0);
   $('#profile-grid').innerHTML = videos.length
     ? videos.map(v => `<div class="tile" data-id="${v.id}"><video src="${v.url}#t=0.1" muted preload="metadata"></video><span>❤️ ${v.likes}</span></div>`).join('')
@@ -367,15 +369,21 @@ async function loadProfile(username) {
   $('#profile-name').title = `${videos.length} videos · ${likes} likes`;
   $('#member-count').textContent = `${users.length}/10`;
   $('#members').innerHTML = users.map(m => `
-    <button class="member" data-member="${esc(m.username)}">${avatar(m.username)}
-      <div><b>@${esc(m.username)}</b><small>${m.videos} video${m.videos === 1 ? '' : 's'}${m.id === state.me.id ? ' · you' : ''}</small></div>
-    </button>`).join('') +
+    <div class="member-row">
+      <button class="member" data-member="${esc(m.username)}">${avatar(m.username)}
+        <div><b>@${esc(m.username)}</b><small>${m.videos} video${m.videos === 1 ? '' : 's'}${m.id === state.me.id ? ' · you' : ''}</small></div>
+      </button>
+      ${state.me.isAdmin && m.id !== state.me.id
+        ? `<button class="member-more" data-menu-uid="${m.id}" data-name="${esc(m.username)}" title="Manage @${esc(m.username)}" aria-label="Manage @${esc(m.username)}">⋯</button>` : ''}
+    </div>`).join('') +
     Array.from({ length: Math.max(0, 10 - users.length) }, () =>
       `<div class="member empty-seat"><div class="avatar" style="background:#333">?</div><div><b>Open seat</b><small>Share the invite code</small></div></div>`).join('');
 }
 $('#profile-screen').addEventListener('click', async e => {
   const tile = e.target.closest('.tile');
   if (tile) return go('feed', { focus: tile.dataset.id });
+  const more = e.target.closest('[data-menu-uid]');
+  if (more) return openMenu(Number(more.dataset.menuUid), more.dataset.name);
   const m = e.target.closest('[data-member]');
   if (m) return go('profile', { user: m.dataset.member });
   try {
@@ -406,46 +414,94 @@ async function loadAdmin() {
       ${avatar(u.username)}
       <div><b>@${esc(u.username)}</b>${u.isAdmin ? '<span class="badge">admin</span>' : ''}
         <small>${u.videos} video${u.videos === 1 ? '' : 's'} · ${u.comments} comment${u.comments === 1 ? '' : 's'} · joined ${ago(u.created_at)}</small></div>
-      <div class="actions">
-        ${u.isAdmin ? '' : '<button class="ghost a-rename">Rename</button>'}
-        <button class="ghost a-bio">Edit bio</button>
-        <button class="ghost a-reset">Reset password</button>
-        ${u.isAdmin ? '' : '<button class="ghost danger a-delete">Delete</button>'}
-      </div>
+      <div class="actions" data-uid="${u.id}" data-name="${esc(u.username)}">${adminButtons(u)}</div>
     </div>`).join('');
 }
+
+// ----- Admin actions, shared by the Admin screen, profiles and the member list -----
+// The admin account itself can't be renamed or deleted from here (see server).
+function adminButtons(u) {
+  const self = u.id === state.me.id;
+  return `${self ? '' : '<button class="ghost" data-admin-act="rename">Rename</button>'}
+    <button class="ghost" data-admin-act="bio">Edit bio</button>
+    <button class="ghost" data-admin-act="reset">Reset password</button>
+    ${self ? '' : '<button class="ghost danger" data-admin-act="delete">Delete</button>'}`;
+}
+
+// Runs one admin action on a member. Returns what changed (or null if cancelled).
+async function adminAct(action, id, name) {
+  const patch = body => api(`/api/admin/users/${id}`, { method: 'PATCH', body });
+  if (action === 'rename') {
+    const username = prompt(`New username for @${name}`, name);
+    if (username === null || username.trim() === name) return null;
+    await patch({ username: username.trim() }); toast(`Renamed to @${username.trim()}`);
+    return { renamed: username.trim() };
+  }
+  if (action === 'bio') {
+    const users = await api('/api/users');
+    const bio = prompt(`Bio for @${name}`, users.find(u => u.id === id)?.bio || '');
+    if (bio === null) return null;
+    await patch({ bio }); toast('Bio updated');
+    return { bio };
+  }
+  if (action === 'reset') {
+    if (!confirm(`Reset @${name}'s password? They'll be logged out everywhere and need the new password to log in.`)) return null;
+    const { newPassword } = await patch({ resetPassword: true });
+    prompt(`New password for @${name}: copy it and send it to them. It won't be shown again.`, newPassword);
+    if (id === state.me.id) { showAuth(); return null; }
+    return { reset: true };
+  }
+  if (action === 'delete') {
+    if (!confirm(`Delete @${name}? This removes their account, videos, comments and likes, and frees their seat. It cannot be undone.`)) return null;
+    await api(`/api/admin/users/${id}`, { method: 'DELETE' });
+    toast(`@${name} deleted`);
+    return { deleted: true };
+  }
+  return null;
+}
+
+// After an admin action, refresh whatever screen the admin is looking at.
+function refreshAfterAdmin(name, result) {
+  if (!result) return;
+  if (!$('#admin-screen').classList.contains('hidden')) return loadAdmin();
+  if (!$('#profile-screen').classList.contains('hidden')) {
+    const viewing = (state.profileUser || '').toLowerCase() === name.toLowerCase();
+    if (viewing && result.deleted) return go('profile');
+    if (viewing && result.renamed) return loadProfile(result.renamed);
+    return loadProfile(state.profileUser);
+  }
+}
+
+// Any button with data-admin-act, inside an element carrying data-uid/data-name.
+document.addEventListener('click', async e => {
+  const btn = e.target.closest('[data-admin-act]'); if (!btn) return;
+  const holder = btn.closest('[data-uid]');
+  const id = Number(holder.dataset.uid), name = holder.dataset.name;
+  closeMenu();
+  try { refreshAfterAdmin(name, await adminAct(btn.dataset.adminAct, id, name)); }
+  catch (err) { toast(err.message); }
+});
+
+// "⋯" next to a member in The Ten list opens a small action menu.
+function openMenu(id, name) {
+  $('#menu-title').textContent = `@${name}`;
+  $('#menu-body').dataset.uid = id; $('#menu-body').dataset.name = name;
+  $('#menu-body').innerHTML = `<button class="ghost" data-member-open="${esc(name)}">View profile</button>` + adminButtons({ id });
+  $('#menu').classList.add('open'); $('#menu-backdrop').classList.remove('hidden');
+}
+function closeMenu() { $('#menu').classList.remove('open'); $('#menu-backdrop').classList.add('hidden'); }
+$('#menu-backdrop').addEventListener('click', closeMenu);
+$('#menu-close').addEventListener('click', closeMenu);
+$('#menu-body').addEventListener('click', e => {
+  const open = e.target.closest('[data-member-open]');
+  if (open) { closeMenu(); go('profile', { user: open.dataset.memberOpen }); }
+});
 $('#invite-form').addEventListener('submit', async e => {
   e.preventDefault();
   try {
     const { inviteCode } = await api('/api/admin/invite', { method: 'PUT', body: { code: e.target.code.value } });
     e.target.code.value = inviteCode;
     toast('Invite code updated');
-  } catch (err) { toast(err.message); }
-});
-$('#admin-users').addEventListener('click', async e => {
-  const row = e.target.closest('.admin-user'); if (!row) return;
-  const { id, name } = row.dataset;
-  const patch = body => api(`/api/admin/users/${id}`, { method: 'PATCH', body });
-  try {
-    if (e.target.closest('.a-rename')) {
-      const username = prompt(`New username for @${name}`, name);
-      if (username === null || username === name) return;
-      await patch({ username }); toast('Renamed'); loadAdmin();
-    } else if (e.target.closest('.a-bio')) {
-      const users = await api('/api/users');
-      const bio = prompt(`Bio for @${name}`, users.find(u => u.id === Number(id))?.bio || '');
-      if (bio === null) return;
-      await patch({ bio }); toast('Bio updated');
-    } else if (e.target.closest('.a-reset')) {
-      if (!confirm(`Reset @${name}'s password? They'll be logged out everywhere and need the new password to log in.`)) return;
-      const { newPassword } = await patch({ resetPassword: true });
-      prompt(`New password for @${name}: copy it and send it to them. It won't be shown again.`, newPassword);
-      if (Number(id) === state.me.id) showAuth();
-    } else if (e.target.closest('.a-delete')) {
-      if (!confirm(`Delete @${name}? This removes their account, videos, comments and likes, and frees their seat. It cannot be undone.`)) return;
-      await api(`/api/admin/users/${id}`, { method: 'DELETE' });
-      toast(`@${name} deleted`); loadAdmin();
-    }
   } catch (err) { toast(err.message); }
 });
 

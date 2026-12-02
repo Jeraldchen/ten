@@ -133,6 +133,18 @@ progress { width: 100%; accent-color: var(--accent); }
 .admin-user small { color: var(--muted); display: block; }
 .admin-user .actions { grid-column: 2; display: flex; gap: 6px; flex-wrap: wrap; }
 .admin-user .actions button { font-size: 13px; padding: 5px 10px; }
+/* Admin shortcuts on profiles and in The Ten list */
+.admin-bar { display: flex; flex-wrap: wrap; gap: 6px; justify-content: center; align-items: center;
+  border: 1px dashed #fe2c5566; border-radius: 12px; padding: 8px 10px; }
+.admin-bar .admin-label { color: var(--accent); font-size: 13px; font-weight: 600; margin-right: 2px; }
+.admin-bar button { font-size: 13px; padding: 5px 10px; }
+.member-row { display: flex; gap: 6px; align-items: stretch; }
+.member-row .member { flex: 1; min-width: 0; }
+.member-more { background: var(--card); border-radius: 10px; width: 44px; font-size: 20px; color: var(--muted); }
+.member-more:hover { color: var(--fg); }
+.menu-sheet { height: auto; }
+.menu-body { display: grid; gap: 8px; padding: 14px 16px calc(18px + env(safe-area-inset-bottom)); }
+.menu-body button { padding: 12px; font-size: 15px; text-align: left; }
 .badge { background: var(--accent); color: #fff; border-radius: 6px; padding: 1px 6px; font-size: 11px; margin-left: 4px; vertical-align: middle; }
 
 .toast { position: fixed; left: 50%; top: 20px; transform: translate(-50%, -80px); background: #fff; color: #000;

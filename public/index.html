@@ -103,6 +103,13 @@
     </form>
   </div>
 
+  <!-- Admin: per-member action menu (opened from "⋯" in The Ten list) -->
+  <div id="menu-backdrop" class="backdrop hidden"></div>
+  <div id="menu" class="sheet menu-sheet" role="dialog" aria-labelledby="menu-title">
+    <div class="sheet-head"><span id="menu-title"></span><button id="menu-close" aria-label="Close">✕</button></div>
+    <div id="menu-body" class="menu-body"></div>
+  </div>
+
   <div id="toast" class="toast"></div>
   <script src="/app.js"></script>
 </body>

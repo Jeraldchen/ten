@@ -26,7 +26,13 @@ You can only edit or delete things you created. The server enforces this, not ju
 
 ### Admin
 
-Set `ADMIN_USERNAME` to the username of an account you already own. That account gets a **🛡️ Admin** button on its profile, which opens a panel where you can:
+Set `ADMIN_USERNAME` to the username of an account you already own. As the admin, you can manage a member from three places:
+
+- **Their profile:** a 🛡️ Admin bar with Rename, Edit bio, Reset password and Delete.
+- **The Ten list on any profile:** tap **⋯** next to a member.
+- **The 🛡️ Admin panel** on your own profile, which also holds the invite code.
+
+The available actions are:
 
 - **Change the invite code.** The new code is saved in the database and takes effect immediately, with no redeploy. `INVITE_CODE` is only the starting value.
 - **Rename a member, edit their bio, or reset their password.** A reset creates a random password that's shown once and logs that member out everywhere.
