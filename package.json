@@ -1,0 +1,9 @@
+{
+  "name": "ten",
+  "version": "1.0.0",
+  "description": "Ten — a tiny TikTok-style video app for 10 people",
+  "main": "server.js",
+  "scripts": { "start": "node server.js" },
+  "engines": { "node": ">=22.13" },
+  "dependencies": { "express": "^4.21.2", "multer": "^2.0.0" }
+}

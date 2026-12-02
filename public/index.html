@@ -1,0 +1,91 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#000000">
+  <title>Ten</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <!-- Auth -->
+  <section id="auth" class="screen hidden">
+    <div class="auth-card">
+      <h1 class="logo">Ten<span>.</span></h1>
+      <p class="tagline">Short videos for your ten favourite people.</p>
+      <div class="tabs">
+        <button data-mode="login" class="tab active">Log in</button>
+        <button data-mode="register" class="tab">Join</button>
+      </div>
+      <form id="auth-form">
+        <input name="username" placeholder="Username" autocomplete="username" required>
+        <input name="password" type="password" placeholder="Password" autocomplete="current-password" required>
+        <input name="invite" placeholder="Invite code" class="register-only hidden">
+        <button type="submit" class="primary" id="auth-submit">Log in</button>
+        <p class="error" id="auth-error"></p>
+      </form>
+      <p class="seats" id="seats"></p>
+    </div>
+  </section>
+
+  <!-- Feed -->
+  <section id="feed-screen" class="screen hidden">
+    <div id="feed" class="feed"></div>
+    <div id="feed-empty" class="empty hidden">
+      <p>No videos yet.</p>
+      <button class="primary" data-go="upload">Post the first one</button>
+    </div>
+    <button id="sound" class="sound" title="Toggle sound">🔇</button>
+  </section>
+
+  <!-- Upload -->
+  <section id="upload-screen" class="screen page hidden">
+    <h2>New video</h2>
+    <form id="upload-form">
+      <label class="drop" id="drop">
+        <input type="file" name="video" accept="video/mp4,video/webm,video/quicktime" hidden>
+        <video id="preview" class="hidden" muted loop playsinline></video>
+        <span id="drop-text">Tap to choose a video<br><small>MP4, WebM or MOV · up to 100 MB</small></span>
+      </label>
+      <textarea name="caption" maxlength="300" placeholder="Write a caption…"></textarea>
+      <button class="primary" type="submit" id="upload-btn">Post</button>
+      <progress id="upload-progress" max="100" value="0" class="hidden"></progress>
+      <p class="error" id="upload-error"></p>
+    </form>
+  </section>
+
+  <!-- Profile / members -->
+  <section id="profile-screen" class="screen page hidden">
+    <div class="profile-head">
+      <div class="avatar big" id="profile-avatar"></div>
+      <h2 id="profile-name"></h2>
+      <p id="profile-bio" class="bio"></p>
+      <div id="profile-actions"></div>
+    </div>
+    <div id="profile-grid" class="grid"></div>
+    <h3 class="members-title">The Ten <span id="member-count"></span></h3>
+    <div id="members" class="members"></div>
+  </section>
+
+  <!-- Bottom nav -->
+  <nav id="nav" class="nav hidden">
+    <button data-go="feed" class="active">🏠<span>Home</span></button>
+    <button data-go="upload" class="plus"><b>＋</b></button>
+    <button data-go="profile">👤<span>Me</span></button>
+  </nav>
+
+  <!-- Comments sheet -->
+  <div id="sheet-backdrop" class="backdrop hidden"></div>
+  <div id="sheet" class="sheet">
+    <div class="sheet-head"><span id="sheet-title">Comments</span><button id="sheet-close">✕</button></div>
+    <div id="comment-list" class="comment-list"></div>
+    <form id="comment-form" class="comment-form">
+      <input name="body" maxlength="500" placeholder="Add a comment…" autocomplete="off">
+      <button class="primary">Send</button>
+    </form>
+  </div>
+
+  <div id="toast" class="toast"></div>
+  <script src="/app.js"></script>
+</body>
+</html>
