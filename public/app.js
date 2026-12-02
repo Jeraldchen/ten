@@ -281,15 +281,15 @@ function uploadToServer(form, onProgress) {
 }
 // Vercel mode: upload straight to Vercel Blob, then save the post.
 async function uploadToBlob(file, caption, onProgress) {
-  const { upload } = await import('https://cdn.jsdelivr.net/npm/@vercel/blob@2.9.0/dist/client.js/+esm');
-  const ext = (file.name.match(/\.(mp4|webm|mov)$/i) || ['.mp4'])[0].toLowerCase();
-  const blob = await upload(`videos/${state.me.id}/clip${ext}`, file, {
-    access: 'public',
+  const { uploadPresigned } = await import('https://cdn.jsdelivr.net/npm/@vercel/blob@2.9.0/dist/client.js/+esm');
+  const ext = { 'video/mp4': '.mp4', 'video/webm': '.webm', 'video/quicktime': '.mov' }[file.type] || '.mp4';
+  const pathname = `videos/${state.me.id}/${crypto.randomUUID()}${ext}`;
+  await uploadPresigned(pathname, file, {
+    access: state.config.blobAccess,
     handleUploadUrl: '/api/blob-upload',
-    multipart: file.size > 20 * 1024 * 1024,
     onUploadProgress: ({ percentage }) => onProgress(percentage),
   });
-  return api('/api/videos', { method: 'POST', body: { url: blob.url, caption } });
+  return api('/api/videos', { method: 'POST', body: { pathname, caption } });
 }
 
 $('#upload-form').addEventListener('submit', async e => {

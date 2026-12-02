@@ -28,11 +28,11 @@ You can only edit or delete things you created. The server enforces this, not ju
 
 - **Backend:** Node.js + Express (`server.js`; `api/index.js` is the Vercel entry point)
 - **Database:** SQLite via `@libsql/client`. Locally it's a file (`ten.db`); on Vercel it's [Turso](https://turso.tech) (hosted SQLite).
-- **Videos:** saved to `uploads/` locally; on Vercel the browser uploads them straight to [Vercel Blob](https://vercel.com/docs/vercel-blob) (100 MB limit)
+- **Videos:** saved to `uploads/` locally. On Vercel the browser uploads them straight to a private [Vercel Blob](https://vercel.com/docs/vercel-blob) store, and members play them through signed links that expire after a few hours (100 MB limit).
 - **Auth:** usernames and passwords hashed with scrypt; sessions are random tokens stored in the DB and sent as an HttpOnly cookie
 - **Frontend:** plain HTML/CSS/JS in `public/`, no build step
 
-The same code runs in both places. It picks Turso when `TURSO_DATABASE_URL` is set and Vercel Blob when `BLOB_READ_WRITE_TOKEN` is set, so you don't need any accounts to run it locally.
+The same code runs in both places. It picks Turso when `TURSO_DATABASE_URL` is set and Vercel Blob when a Blob store is connected (`BLOB_STORE_ID` or `BLOB_READ_WRITE_TOKEN`), so you don't need any accounts to run it locally.
 
 ## Run it
 
@@ -51,7 +51,8 @@ Open http://localhost:3000, choose **Join**, and enter the invite code.
 | `PORT` | `3000` | HTTP port |
 | `DB_PATH` | `./ten.db` | SQLite file location (local mode) |
 | `TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN` | — | Use a Turso database instead of the local file |
-| `BLOB_READ_WRITE_TOKEN` | — | Store videos in Vercel Blob instead of `uploads/` |
+| `BLOB_STORE_ID` (or `BLOB_READ_WRITE_TOKEN`) | — | Store videos in Vercel Blob instead of `uploads/`. Added automatically when you connect a Blob store. |
+| `BLOB_ACCESS` | `private` | Set to `public` only if your Blob store is public |
 
 ## API
 
@@ -78,11 +79,11 @@ DELETE /api/comments/:id
 
 1. In Vercel, choose **Add New → Project** and import this GitHub repo. Leave the build settings as they are, since `vercel.json` handles them.
 2. Open the project's **Storage** tab:
-   - **Create → Blob**, then connect it to the project. This adds `BLOB_READ_WRITE_TOKEN`.
+   - **Create → Blob**, then connect it to the project. This adds `BLOB_STORE_ID`, and the app signs in to Blob with Vercel's built-in OIDC, so there's no token to copy.
    - **Create → Turso** (from the Marketplace), then connect it. This adds `TURSO_DATABASE_URL` and `TURSO_AUTH_TOKEN`.
 3. In **Settings → Environment Variables**, add `INVITE_CODE` with your own secret code.
 4. Under **Deployments**, redeploy so the new variables take effect. The tables are created automatically on the first request.
 
-**Privacy note:** on Vercel, video files are stored in Blob at random, unguessable URLs. Only members can see the feed that lists them, but anyone who gets hold of an exact video URL can play it. In local mode, video files are behind the login.
+**Privacy:** videos are stored in a private Blob store. Only logged-in members get playback links, and each link stops working after about 6 hours.
 
 You can also host it anywhere with a persistent disk (Render, Railway, Fly.io, a VPS) using plain `npm start`, without setting any extra variables.

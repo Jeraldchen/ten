@@ -10,15 +10,20 @@ const crypto = require('node:crypto');
 const path = require('node:path');
 const fs = require('node:fs');
 const { createClient } = require('@libsql/client');
-const { del: deleteBlob } = require('@vercel/blob');
-const { handleUpload } = require('@vercel/blob/client');
+const { del: deleteBlob, head: headBlob, issueSignedToken, presignUrl } = require('@vercel/blob');
+const { handleUploadPresigned } = require('@vercel/blob/client');
 
 const INVITE_CODE = process.env.INVITE_CODE || 'ten-friends';
 const MAX_USERS = 10;
 const MAX_VIDEO_BYTES = 100 * 1024 * 1024;
 const VIDEO_TYPES = ['video/mp4', 'video/webm', 'video/quicktime'];
 const SESSION_DAYS = 30;
-const USE_BLOB = !!process.env.BLOB_READ_WRITE_TOKEN;
+// Vercel Blob is used when the project has a Blob store connected. New stores
+// authenticate with BLOB_STORE_ID + Vercel's OIDC token; older ones with a
+// read-write token. The SDK handles either.
+const USE_BLOB = !!(process.env.BLOB_STORE_ID || process.env.BLOB_READ_WRITE_TOKEN);
+const BLOB_ACCESS = process.env.BLOB_ACCESS === 'public' ? 'public' : 'private';
+const VIEW_LINK_HOURS = 6;
 const UPLOAD_DIR = path.join(__dirname, 'uploads');
 
 // ---------- Database ----------
@@ -98,22 +103,39 @@ function requireAuth(req, res, next) {
 const h = fn => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
 
 // ---------- Media storage ----------
-const mediaUrl = filename => filename.startsWith('https://') ? filename : `/uploads/${filename}`;
+// videos.filename holds either a local file name ("abc.mp4") or, on Vercel,
+// "blob:<pathname>" for a file in the private Blob store.
+const BLOB_PREFIX = 'blob:';
+
+// Private Blob files can only be played through signed links. We get one
+// read token from Vercel per few hours and sign each video's link locally.
+let readTokenPromise = null;
+async function readToken() {
+  const current = readTokenPromise && await readTokenPromise.catch(() => null);
+  if (current && current.validUntil - Date.now() > 60 * 60 * 1000) return current;
+  readTokenPromise = issueSignedToken({
+    pathname: '*', operations: ['get', 'head'], validUntil: Date.now() + VIEW_LINK_HOURS * 3600 * 1000,
+  });
+  return readTokenPromise;
+}
+async function mediaUrl(filename) {
+  if (!filename.startsWith(BLOB_PREFIX)) return `/uploads/${filename}`;
+  const token = await readToken();
+  const { presignedUrl } = await presignUrl(token, {
+    operation: 'get', pathname: filename.slice(BLOB_PREFIX.length), access: BLOB_ACCESS, validUntil: token.validUntil,
+  });
+  return presignedUrl;
+}
 async function removeMedia(filename) {
   try {
-    if (filename.startsWith('https://')) await deleteBlob(filename);
+    if (filename.startsWith(BLOB_PREFIX)) await deleteBlob(filename.slice(BLOB_PREFIX.length));
     else await fs.promises.rm(path.join(UPLOAD_DIR, filename), { force: true });
   } catch (e) { console.error('Could not delete media', filename, e.message); }
 }
-// A Blob URL is only accepted if it is in our store's videos/<userId>/ folder,
-// so people can't attach someone else's file (or any random URL) to a post.
-function isOwnBlobUrl(url, userId) {
-  try {
-    const u = new URL(url);
-    return u.protocol === 'https:' && u.hostname.endsWith('.blob.vercel-storage.com')
-      && u.pathname.startsWith(`/videos/${userId}/`);
-  } catch { return false; }
-}
+// Uploads must go to videos/<your user id>/<random id>.<ext>, so people can't
+// write into (or attach) someone else's files.
+const isOwnBlobPath = (pathname, userId) =>
+  typeof pathname === 'string' && new RegExp(`^videos/${userId}/[A-Za-z0-9-]{16,64}\\.(mp4|webm|mov)$`).test(pathname);
 
 // ---------- App ----------
 const app = express();
@@ -138,7 +160,7 @@ if (!USE_BLOB) {
 
 const USERNAME_RE = /^[a-zA-Z0-9_]{3,20}$/;
 
-app.get('/api/config', (_req, res) => res.json({ blob: USE_BLOB, maxVideoBytes: MAX_VIDEO_BYTES }));
+app.get('/api/config', (_req, res) => res.json({ blob: USE_BLOB, blobAccess: BLOB_ACCESS, maxVideoBytes: MAX_VIDEO_BYTES }));
 
 // ----- Auth -----
 app.post('/api/register', h(async (req, res) => {
@@ -186,10 +208,10 @@ const VIDEO_SELECT = `
     (SELECT COUNT(*) FROM comments c WHERE c.video_id = v.id) AS comments,
     EXISTS(SELECT 1 FROM likes l WHERE l.video_id = v.id AND l.user_id = ?) AS liked
   FROM videos v JOIN users u ON u.id = v.user_id`;
-const shapeVideo = v => ({
+const shapeVideo = async v => ({
   id: Number(v.id), caption: v.caption, created_at: v.created_at, user_id: Number(v.user_id),
   username: v.username, likes: Number(v.likes), comments: Number(v.comments),
-  liked: !!Number(v.liked), url: mediaUrl(v.filename),
+  liked: !!Number(v.liked), url: await mediaUrl(v.filename),
 });
 const getVideo = async (viewerId, id) => shapeVideo(await get(`${VIDEO_SELECT} WHERE v.id = ?`, [viewerId, id]));
 
@@ -197,23 +219,24 @@ app.get('/api/videos', requireAuth, h(async (req, res) => {
   const rows = req.query.user
     ? await all(`${VIDEO_SELECT} WHERE u.username = ? ORDER BY v.id DESC`, [req.user.id, req.query.user])
     : await all(`${VIDEO_SELECT} ORDER BY v.id DESC`, [req.user.id]);
-  res.json(rows.map(shapeVideo));
+  res.json(await Promise.all(rows.map(shapeVideo)));
 }));
 
-// Vercel mode, step 1: the browser asks for a short-lived token, then uploads
-// the video straight to Vercel Blob (Vercel functions can't receive big files).
+// Vercel mode, step 1: the browser asks for a short-lived upload link, then
+// sends the video straight to Vercel Blob (Vercel functions can't receive big files).
 app.post('/api/blob-upload', requireAuth, h(async (req, res) => {
   if (!USE_BLOB) return res.status(404).json({ error: 'Blob uploads are not enabled' });
-  const pathname = req.body?.payload?.pathname;
-  if (req.body?.type === 'blob.generate-client-token' && !String(pathname).startsWith(`videos/${req.user.id}/`))
+  if (req.body?.type !== 'blob.generate-presigned-url' || !isOwnBlobPath(req.body.payload?.pathname, req.user.id))
     return res.status(400).json({ error: 'Invalid upload path' });
-  const result = await handleUpload({
+  const limits = { allowedContentTypes: VIDEO_TYPES, maximumSizeInBytes: MAX_VIDEO_BYTES };
+  const result = await handleUploadPresigned({
     body: req.body,
     request: req,
-    onBeforeGenerateToken: async pathname => {
-      if (!pathname.startsWith(`videos/${req.user.id}/`)) throw new Error('Invalid upload path');
-      return { allowedContentTypes: VIDEO_TYPES, maximumSizeInBytes: MAX_VIDEO_BYTES, addRandomSuffix: true };
-    },
+    webhookPublicKey: process.env.BLOB_WEBHOOK_PUBLIC_KEY || 'unused', // only needed for upload callbacks, which we don't use
+    getSignedToken: async pathname => ({
+      token: await issueSignedToken({ pathname, operations: ['put'], validUntil: Date.now() + 3600 * 1000, ...limits }),
+      urlOptions: limits,
+    }),
   });
   res.json(result);
 }));
@@ -236,9 +259,11 @@ app.post('/api/videos', requireAuth, (req, res, next) =>
 h(async (req, res) => {
   let filename;
   if (USE_BLOB) {
-    // Vercel mode, step 2: save the post, pointing at the uploaded Blob.
-    if (!isOwnBlobUrl(req.body?.url, req.user.id)) return res.status(400).json({ error: 'Upload the video first' });
-    filename = req.body.url;
+    // Vercel mode, step 2: save the post, pointing at the uploaded Blob file.
+    const pathname = req.body?.pathname;
+    if (!isOwnBlobPath(pathname, req.user.id)) return res.status(400).json({ error: 'Upload the video first' });
+    try { await headBlob(pathname); } catch { return res.status(400).json({ error: 'Upload the video first' }); }
+    filename = BLOB_PREFIX + pathname;
   } else {
     if (!req.file) return res.status(400).json({ error: 'Please choose an MP4, WebM or MOV video' });
     filename = req.file.filename;
