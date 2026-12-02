@@ -64,7 +64,7 @@ Open http://localhost:3000, choose **Join**, and enter the invite code.
 
 | Env var | Default | Purpose |
 |---|---|---|
-| `INVITE_CODE` | `ten-friends` | Starting invite code. **Change it before you share the app.** The admin can change it later in the app. |
+| `INVITE_CODE` | `ten-friends` (local only) | Starting invite code. **Change it before you share the app.** The admin can change it later in the app. The `ten-friends` default only applies locally: in production (on Vercel, or with `NODE_ENV=production`) there is no default, and joining is refused until `INVITE_CODE` is set or the admin saves a code in the app. |
 | `ADMIN_USERNAME` | — | Username of the admin account (see **Admin** above) |
 | `PORT` | `3000` | HTTP port |
 | `DB_PATH` | `./ten.db` | SQLite file location (local mode) |
@@ -93,15 +93,17 @@ PATCH  /api/comments/:id        {body}
 DELETE /api/comments/:id
 ```
 
+**Rate limits:** login allows 30 attempts per IP and 10 per username every 15 minutes (a successful login clears the username's count). Joining allows 10 attempts per IP and per username every hour. Over the limit, the API answers `429` with a `Retry-After` header. Counts are kept in memory, so they reset on restart, and on Vercel each running instance counts separately: the limit is best effort, not exact.
+
 ## Deploying to Vercel
 
 1. In Vercel, choose **Add New → Project** and import this GitHub repo. Leave the build settings as they are, since `vercel.json` handles them.
 2. Open the project's **Storage** tab:
    - **Create → Blob**, then connect it to the project. This adds `BLOB_STORE_ID`, and the app signs in to Blob with Vercel's built-in OIDC, so there's no token to copy.
    - **Create → Turso** (from the Marketplace), then connect it. This adds `TURSO_DATABASE_URL` and `TURSO_AUTH_TOKEN`.
-3. In **Settings → Environment Variables**, add `INVITE_CODE` with your own secret code. Once you've joined, also add `ADMIN_USERNAME` with your username.
+3. In **Settings → Environment Variables**, add `INVITE_CODE` with your own secret code (nobody can join until you do; the public `ten-friends` default is not used on Vercel). Once you've joined, also add `ADMIN_USERNAME` with your username.
 4. Under **Deployments**, redeploy so the new variables take effect. The tables are created automatically on the first request.
 
 **Privacy:** videos are stored in a private Blob store. Only logged-in members get playback links, and each link stops working after about 6 hours.
 
-You can also host it anywhere with a persistent disk (Render, Railway, Fly.io, a VPS) using plain `npm start`, without setting any extra variables.
+You can also host it anywhere with a persistent disk (Render, Railway, Fly.io, a VPS) using plain `npm start`. Set `INVITE_CODE` there too; if you also set `NODE_ENV=production`, joining stays closed until you do.
