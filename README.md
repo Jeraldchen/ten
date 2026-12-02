@@ -67,6 +67,7 @@ Open http://localhost:3000, choose **Join**, and enter the invite code.
 | `INVITE_CODE` | `ten-friends` locally; none on Vercel | Starting invite code. **Change it before you share the app.** On Vercel there's no default: joining stays closed until you set it. The admin can change it later in the app. |
 | `ADMIN_USERNAME` | — | Username of the admin account (see **Admin** above) |
 | `PORT` | `3000` | HTTP port |
+| `TRUST_PROXY` | `1` on Vercel, otherwise `0` | Number of reverse-proxy hops to trust for the client IP (used for rate limiting). Set to `1` behind Render, Railway, Fly.io or nginx. |
 | `DB_PATH` | `./ten.db` | SQLite file location (local mode) |
 | `TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN` | — | Use a Turso database instead of the local file |
 | `BLOB_STORE_ID` (or `BLOB_READ_WRITE_TOKEN`) | — | Store videos in Vercel Blob instead of `uploads/`. Added automatically when you connect a Blob store. |

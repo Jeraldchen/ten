@@ -4,7 +4,22 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 
-function startServer(env = {}) {
+// latencyMs adds a delay to every database call, like a hosted database
+// (Turso) where each query is a network round trip. Races only show up then.
+function startServer(env = {}, { latencyMs = 0 } = {}) {
+  if (latencyMs) {
+    const libsql = require('@libsql/client');
+    const create = libsql.createClient;
+    const wait = () => new Promise(r => setTimeout(r, latencyMs));
+    libsql.createClient = opts => {
+      const c = create(opts);
+      for (const m of ['execute', 'batch']) {
+        const orig = c[m].bind(c);
+        c[m] = async (...a) => { await wait(); return orig(...a); };
+      }
+      return c;
+    };
+  }
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ten-test-'));
   Object.assign(process.env, { DB_PATH: path.join(dir, 'ten.db'), INVITE_CODE: 'let-me-in', ...env });
   delete process.env.BLOB_STORE_ID;

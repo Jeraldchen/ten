@@ -220,8 +220,10 @@ const isOwnBlobPath = (pathname, userId) =>
 // ---------- App ----------
 const app = express();
 app.disable('x-powered-by');
-// On Vercel, the client IP (for rate limiting) comes from the proxy's X-Forwarded-For.
-app.set('trust proxy', process.env.VERCEL ? 1 : false);
+// Behind a reverse proxy (Vercel, Render, Fly.io…), the client IP used for rate
+// limiting comes from X-Forwarded-For. TRUST_PROXY = number of proxy hops to
+// trust; defaults to 1 on Vercel and 0 (direct connections) elsewhere.
+app.set('trust proxy', Number(process.env.TRUST_PROXY ?? (process.env.VERCEL ? 1 : 0)));
 app.use((_req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'DENY');
@@ -293,7 +295,7 @@ app.get('/api/config', (_req, res) => res.json({
 }));
 
 // ----- Auth -----
-app.post('/api/register', limitByIp(10), h(async (req, res) => {
+app.post('/api/register', limitByIp(20), h(async (req, res) => {
   const username = str(req.body?.username), password = str(req.body?.password), invite = str(req.body?.invite);
   const code = await getInviteCode();
   if (!code) return res.status(403).json({ error: 'Joining is closed until the owner sets an invite code' });

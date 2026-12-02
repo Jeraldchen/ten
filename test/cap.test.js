@@ -5,7 +5,7 @@ const { startServer } = require('./helpers');
 // VERCEL=1 makes the app trust X-Forwarded-For, so each request can come from
 // its own "IP" and the per-IP sign-up limit doesn't get in the way.
 let s;
-before(async () => { s = await startServer({ VERCEL: '1' }); });
+before(async () => { s = await startServer({ VERCEL: '1' }, { latencyMs: 20 }); });
 after(() => s.close());
 
 test('simultaneous sign-ups never exceed 10 members', async () => {
@@ -21,7 +21,7 @@ test('simultaneous sign-ups never exceed 10 members', async () => {
 
 test('the per-IP sign-up limit kicks in', async () => {
   let last;
-  for (let i = 0; i < 11; i++)
+  for (let i = 0; i < 21; i++)
     last = await s.call('POST', '/api/register', { body: { username: 'x', invite: 'bad' }, headers: { 'X-Forwarded-For': '10.9.9.9' } });
   assert.equal(last.status, 429);
 });
