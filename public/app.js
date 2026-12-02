@@ -106,14 +106,34 @@ async function loadFeed(focusId) {
     if (en.isIntersecting) { v.muted = state.muted; v.play().catch(() => {}); }
     else { v.pause(); v.currentTime = 0; }
   }), { root: feed, threshold: 0.6 });
-  feed.querySelectorAll('.clip').forEach(c => observer.observe(c));
+  feed.querySelectorAll('.clip').forEach(c => { observer.observe(c); fitVideo(c); });
   if (focusId) feed.querySelector(`[data-id="${focusId}"]`)?.scrollIntoView();
+}
+
+// Portrait videos fill the screen (cropping a little at most). Square and
+// landscape videos would lose most of the picture that way, so they're shown
+// whole, on a blurred, darkened copy of their own frame.
+const WIDE_RATIO = 0.8; // width ÷ height at or above this counts as "wide"
+function fitVideo(clip) {
+  const video = clip.querySelector('video'), canvas = clip.querySelector('.clip-bg');
+  const paintBackdrop = () => {
+    if (!clip.classList.contains('wide') || !video.videoWidth) return;
+    const g = canvas.getContext('2d'), s = Math.max(canvas.width / video.videoWidth, canvas.height / video.videoHeight);
+    const w = video.videoWidth * s, h = video.videoHeight * s;
+    try { g.drawImage(video, (canvas.width - w) / 2, (canvas.height - h) / 2, w, h); } catch {}
+  };
+  const measure = () => clip.classList.toggle('wide', video.videoWidth / video.videoHeight >= WIDE_RATIO);
+  video.addEventListener('loadedmetadata', measure);
+  video.addEventListener('loadeddata', paintBackdrop);
+  if (video.readyState >= 1) { measure(); paintBackdrop(); }
+  video.addEventListener('playing', paintBackdrop, { once: true });
 }
 
 function clipHTML(v) {
   const mine = v.user_id === state.me.id;
   return `
   <article class="clip" data-id="${v.id}">
+    <canvas class="clip-bg" width="90" height="160"></canvas>
     <video src="${v.url}" loop playsinline preload="metadata" muted></video>
     <div class="paused hidden">▶</div>
     <div class="shade"></div>
