@@ -143,10 +143,13 @@ function tooMany(res, checks) {
 const userKey = name => String(name).trim().toLowerCase().slice(0, 64);
 
 // ---------- Sessions ----------
+// A cookie with bad %-escapes must not crash the request: keep the raw value
+// (it simply won't match any session).
+const safeDecode = s => { try { return decodeURIComponent(s); } catch { return s; } };
 function parseCookies(header = '') {
   return Object.fromEntries(
     header.split(';').map(c => c.trim().split('=')).filter(p => p[0])
-      .map(([k, ...v]) => [k, decodeURIComponent(v.join('='))]));
+      .map(([k, ...v]) => [k, safeDecode(v.join('='))]));
 }
 const isHttps = req => req.secure || req.headers['x-forwarded-proto'] === 'https';
 async function createSession(req, res, userId) {
