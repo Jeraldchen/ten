@@ -7,6 +7,7 @@
 const express = require('express');
 const multer = require('multer');
 const crypto = require('node:crypto');
+const { promisify } = require('node:util');
 const path = require('node:path');
 const fs = require('node:fs');
 const { createClient } = require('@libsql/client');
@@ -14,8 +15,13 @@ const { del: deleteBlob, head: headBlob, issueSignedToken, presignUrl } = requir
 const { handleUploadPresigned } = require('@vercel/blob/client');
 
 // Starting invite code. Once the admin changes it in the app, the new code is
-// stored in the database and takes priority over this.
-const INVITE_CODE = process.env.INVITE_CODE || 'ten-friends';
+// stored in the database and takes priority over this. The public default
+// 'ten-friends' is only used for local development: in production (on Vercel
+// or with NODE_ENV=production) there is no default, and joining stays closed
+// until INVITE_CODE is set or the admin saves a code in the app.
+const IS_PRODUCTION = !!process.env.VERCEL || process.env.NODE_ENV === 'production';
+const DEV_INVITE_CODE = 'ten-friends';
+const INVITE_CODE = (process.env.INVITE_CODE || '').trim() || (IS_PRODUCTION ? '' : DEV_INVITE_CODE);
 // The member with this username is the admin (case-insensitive). Unset = no admin.
 const ADMIN_USERNAME = (process.env.ADMIN_USERNAME || '').trim().toLowerCase();
 const MAX_USERS = 10;
@@ -75,15 +81,66 @@ const ready = db.batch([
 ], 'write');
 
 // ---------- Passwords (scrypt, no extra dependency) ----------
-function hashPassword(pw) {
+// Stored as "<salt hex>:<hash hex>". The async scrypt runs off the main thread,
+// so a burst of logins doesn't freeze the server.
+const scrypt = promisify(crypto.scrypt);
+async function hashPassword(pw) {
   const salt = crypto.randomBytes(16);
-  return `${salt.toString('hex')}:${crypto.scryptSync(pw, salt, 64).toString('hex')}`;
+  return `${salt.toString('hex')}:${(await scrypt(String(pw), salt, 64)).toString('hex')}`;
 }
-function verifyPassword(pw, stored) {
-  const [saltHex, hashHex] = stored.split(':');
-  const hash = crypto.scryptSync(pw, Buffer.from(saltHex, 'hex'), 64);
-  return crypto.timingSafeEqual(hash, Buffer.from(hashHex, 'hex'));
+async function verifyPassword(pw, stored) {
+  const [saltHex = '', hashHex = ''] = String(stored).split(':');
+  const expected = Buffer.from(hashHex, 'hex');
+  const hash = await scrypt(String(pw), Buffer.from(saltHex, 'hex'), 64);
+  return expected.length === hash.length && crypto.timingSafeEqual(hash, expected);
 }
+// Checked when the username doesn't exist, so unknown and real usernames take
+// the same time to reject and logins don't reveal who is a member.
+const dummyHash = hashPassword(crypto.randomBytes(16).toString('hex'));
+
+// Constant-time string comparison (hashing first makes the lengths equal).
+const sha256 = s => crypto.createHash('sha256').update(String(s)).digest();
+const safeEqual = (a, b) => crypto.timingSafeEqual(sha256(a), sha256(b));
+
+// ---------- Rate limiting (in memory) ----------
+// Counts attempts per key in a fixed window. Memory is per process, so on
+// Vercel each running instance keeps its own counts: best effort, not a
+// global limit.
+function rateLimiter({ max, windowMs }) {
+  const hits = new Map(); // key -> { count, resetAt }
+  return {
+    // Records an attempt. Returns seconds to wait if over the limit, else 0.
+    hit(key) {
+      const now = Date.now();
+      if (hits.size > 10000) for (const [k, v] of hits) if (v.resetAt <= now) hits.delete(k);
+      let entry = hits.get(key);
+      if (!entry || entry.resetAt <= now) hits.set(key, entry = { count: 0, resetAt: now + windowMs });
+      entry.count++;
+      return entry.count > max ? Math.ceil((entry.resetAt - now) / 1000) : 0;
+    },
+    reset(key) { hits.delete(key); },
+  };
+}
+const MINUTE = 60 * 1000;
+const loginByIp = rateLimiter({ max: 30, windowMs: 15 * MINUTE });
+const loginByUser = rateLimiter({ max: 10, windowMs: 15 * MINUTE });
+const registerByIp = rateLimiter({ max: 10, windowMs: 60 * MINUTE });
+const registerByUser = rateLimiter({ max: 10, windowMs: 60 * MINUTE });
+// Checks the limiters in order (per-IP first) and sends a 429 at the first one
+// that is over its limit, without counting the attempt in the later ones (so a
+// blocked IP can't keep filling memory with new usernames). Returns true when
+// the request was rejected.
+function tooMany(res, checks) {
+  for (const [limiter, key] of checks) {
+    const wait = limiter.hit(key);
+    if (!wait) continue;
+    res.setHeader('Retry-After', String(wait));
+    res.status(429).json({ error: `Too many attempts. Please wait ${Math.ceil(wait / 60)} min and try again.` });
+    return true;
+  }
+  return false;
+}
+const userKey = name => String(name).trim().toLowerCase().slice(0, 64);
 
 // ---------- Sessions ----------
 function parseCookies(header = '') {
@@ -152,6 +209,10 @@ const isOwnBlobPath = (pathname, userId) =>
 
 // ---------- App ----------
 const app = express();
+// On Vercel, requests come through Vercel's proxy, which sets X-Forwarded-For
+// to the real client IP; trust that one hop so req.ip is the visitor's address.
+// Locally there is no proxy, so the header is ignored (it could be faked).
+if (process.env.VERCEL) app.set('trust proxy', 1);
 app.use(express.json());
 app.use(h(async (req, _res, next) => {
   await ready;
@@ -174,9 +235,11 @@ if (!USE_BLOB) {
 const USERNAME_RE = /^[a-zA-Z0-9_]{3,20}$/;
 const USERNAME_HINT = 'Username: 3–20 letters, numbers or _';
 
+// The current invite code, or '' if none is set (production without
+// INVITE_CODE and no code saved by the admin), which means joining is closed.
 async function getInviteCode() {
   const row = await get("SELECT value FROM settings WHERE key = 'invite_code'");
-  return row ? row.value : INVITE_CODE;
+  return (row && row.value) || INVITE_CODE;
 }
 
 // Removes a member and everything they made: videos (and their files), likes,
@@ -199,9 +262,12 @@ app.get('/api/config', (_req, res) => res.json({ blob: USE_BLOB, blobAccess: BLO
 // ----- Auth -----
 app.post('/api/register', h(async (req, res) => {
   const { username = '', password = '', invite = '' } = req.body || {};
-  if (invite.trim() !== await getInviteCode()) return res.status(403).json({ error: 'Wrong invite code' });
-  if (!USERNAME_RE.test(username)) return res.status(400).json({ error: USERNAME_HINT });
-  if (password.length < 6) return res.status(400).json({ error: 'Password must be at least 6 characters' });
+  if (tooMany(res, [[registerByIp, req.ip], [registerByUser, userKey(username)]])) return;
+  const code = await getInviteCode();
+  if (!code) return res.status(403).json({ error: 'Joining is closed: the invite code hasn’t been set up yet. Ask the admin.' });
+  if (!safeEqual(String(invite).trim(), code)) return res.status(403).json({ error: 'Wrong invite code' });
+  if (typeof username !== 'string' || !USERNAME_RE.test(username)) return res.status(400).json({ error: USERNAME_HINT });
+  if (typeof password !== 'string' || password.length < 6) return res.status(400).json({ error: 'Password must be at least 6 characters' });
   // Admin rights come from the name, so only the very first member may sign up
   // with ADMIN_USERNAME (the owner on a fresh install). After that the admin
   // must be an existing account, or anyone with the invite could claim it.
@@ -213,7 +279,7 @@ app.post('/api/register', h(async (req, res) => {
     // Check the cap and insert in one statement, so parallel sign-ups can't
     // all see "9 members" and each get in.
     const r = await run(`INSERT INTO users (username, password_hash)
-      SELECT ?, ? WHERE (SELECT COUNT(*) FROM users) < ?`, [username, hashPassword(password), MAX_USERS]);
+      SELECT ?, ? WHERE (SELECT COUNT(*) FROM users) < ?`, [username, await hashPassword(password), MAX_USERS]);
     if (!r.rowsAffected) return res.status(403).json({ error: `Ten is full — all ${MAX_USERS} spots are taken` });
     const id = Number(r.lastInsertRowid);
     await createSession(req, res, id);
@@ -226,9 +292,13 @@ app.post('/api/register', h(async (req, res) => {
 
 app.post('/api/login', h(async (req, res) => {
   const { username = '', password = '' } = req.body || {};
-  const u = await get('SELECT * FROM users WHERE username = ?', [username]);
-  if (!u || !verifyPassword(password, u.password_hash))
-    return res.status(401).json({ error: 'Wrong username or password' });
+  const key = userKey(username);
+  if (tooMany(res, [[loginByIp, req.ip], [loginByUser, key]])) return;
+  const u = await get('SELECT * FROM users WHERE username = ?', [String(username)]);
+  // Always run scrypt, even for unknown usernames, so timing reveals nothing.
+  const ok = await verifyPassword(password, u ? u.password_hash : await dummyHash);
+  if (!u || !ok) return res.status(401).json({ error: 'Wrong username or password' });
+  loginByUser.reset(key);
   await createSession(req, res, Number(u.id));
   res.json({ id: Number(u.id), username: u.username });
 }));
@@ -474,7 +544,7 @@ app.patch('/api/admin/users/:id', requireAdmin, h(async (req, res) => {
     const alphabet = 'abcdefghjkmnpqrstuvwxyz23456789';
     result.newPassword = Array.from(crypto.randomBytes(10), b => alphabet[b % alphabet.length]).join('');
     await db.batch([
-      { sql: 'UPDATE users SET password_hash = ? WHERE id = ?', args: [hashPassword(result.newPassword), u.id] },
+      { sql: 'UPDATE users SET password_hash = ? WHERE id = ?', args: [await hashPassword(result.newPassword), u.id] },
       { sql: 'DELETE FROM sessions WHERE user_id = ?', args: [u.id] },
     ], 'write');
   }
@@ -503,7 +573,8 @@ if (require.main === module) {
   app.listen(PORT, () => {
     console.log(`Ten is running at http://localhost:${PORT}`);
     console.log(`Database: ${process.env.TURSO_DATABASE_URL ? 'Turso' : 'local ten.db'} · Videos: ${USE_BLOB ? 'Vercel Blob' : 'local uploads/'}`);
-    if (INVITE_CODE === 'ten-friends') console.log('Invite code: ten-friends (default — set INVITE_CODE to change)');
+    if (INVITE_CODE === DEV_INVITE_CODE) console.log(`Invite code: ${DEV_INVITE_CODE} (local default — set INVITE_CODE to change)`);
+    if (!INVITE_CODE) console.log('No INVITE_CODE set: joining stays closed until the admin saves an invite code');
     console.log(ADMIN_USERNAME ? `Admin: ${ADMIN_USERNAME}` : 'No admin (set ADMIN_USERNAME to enable the admin panel)');
   });
 }
