@@ -202,10 +202,12 @@ app.post('/api/register', h(async (req, res) => {
   if (invite.trim() !== await getInviteCode()) return res.status(403).json({ error: 'Wrong invite code' });
   if (!USERNAME_RE.test(username)) return res.status(400).json({ error: USERNAME_HINT });
   if (password.length < 6) return res.status(400).json({ error: 'Password must be at least 6 characters' });
-  const { n } = await get('SELECT COUNT(*) AS n FROM users');
-  if (n >= MAX_USERS) return res.status(403).json({ error: `Ten is full — all ${MAX_USERS} spots are taken` });
   try {
-    const r = await run('INSERT INTO users (username, password_hash) VALUES (?, ?)', [username, hashPassword(password)]);
+    // Check the cap and insert in one statement, so parallel sign-ups can't
+    // all see "9 members" and each get in.
+    const r = await run(`INSERT INTO users (username, password_hash)
+      SELECT ?, ? WHERE (SELECT COUNT(*) FROM users) < ?`, [username, hashPassword(password), MAX_USERS]);
+    if (!r.rowsAffected) return res.status(403).json({ error: `Ten is full — all ${MAX_USERS} spots are taken` });
     const id = Number(r.lastInsertRowid);
     await createSession(req, res, id);
     res.json({ id, username });
