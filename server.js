@@ -242,7 +242,9 @@ app.post('/api/blob-upload', requireAuth, h(async (req, res) => {
 }));
 
 // Local mode: the video file comes to this server and is saved to ./uploads.
-const localUpload = multer({
+// (Only set up when Blob is off: multer creates the folder immediately, and
+// Vercel's file system is read-only.)
+const localUpload = USE_BLOB ? null : multer({
   storage: multer.diskStorage({
     destination: UPLOAD_DIR,
     filename: (_req, file, cb) => {
