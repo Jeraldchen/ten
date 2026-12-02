@@ -13,16 +13,21 @@
     <div class="auth-card">
       <h1 class="logo">Ten<span>.</span></h1>
       <p class="tagline">Short videos for your ten favourite people.</p>
-      <div class="tabs">
-        <button data-mode="login" class="tab active">Log in</button>
-        <button data-mode="register" class="tab">Join</button>
+      <div class="tabs" role="tablist" aria-label="Log in or join">
+        <button type="button" role="tab" aria-selected="true" aria-controls="auth-form" data-mode="login" class="tab active">Log in</button>
+        <button type="button" role="tab" aria-selected="false" aria-controls="auth-form" data-mode="register" class="tab">Join</button>
       </div>
       <form id="auth-form">
-        <input name="username" placeholder="Username" autocomplete="username" required>
-        <input name="password" type="password" placeholder="Password" autocomplete="current-password" required>
-        <input name="invite" placeholder="Invite code" class="register-only hidden">
+        <label class="sr-only" for="auth-username">Username</label>
+        <input id="auth-username" name="username" placeholder="Username" autocomplete="username" required>
+        <label class="sr-only" for="auth-password">Password</label>
+        <input id="auth-password" name="password" type="password" placeholder="Password" autocomplete="current-password" required>
+        <div class="register-only hidden">
+          <label class="sr-only" for="auth-invite">Invite code</label>
+          <input id="auth-invite" name="invite" placeholder="Invite code" autocomplete="off">
+        </div>
         <button type="submit" class="primary" id="auth-submit">Log in</button>
-        <p class="error" id="auth-error"></p>
+        <p class="error" id="auth-error" role="alert"></p>
       </form>
       <p class="seats" id="seats"></p>
     </div>
@@ -35,7 +40,7 @@
       <p>No videos yet.</p>
       <button class="primary" data-go="upload">Post the first one</button>
     </div>
-    <button id="sound" class="sound" title="Toggle sound">🔇</button>
+    <button id="sound" class="sound" title="Sound" aria-label="Sound" aria-pressed="false">🔇</button>
   </section>
 
   <!-- Upload -->
@@ -43,14 +48,15 @@
     <h2>New video</h2>
     <form id="upload-form">
       <label class="drop" id="drop">
-        <input type="file" name="video" accept="video/mp4,video/webm,video/quicktime" hidden>
+        <input type="file" name="video" accept="video/mp4,video/webm,video/quicktime" class="sr-only">
         <video id="preview" class="hidden" muted loop playsinline></video>
         <span id="drop-text">Tap to choose a video<br><small>MP4, WebM or MOV · up to 100 MB</small></span>
       </label>
-      <textarea name="caption" maxlength="300" placeholder="Write a caption…"></textarea>
+      <label class="sr-only" for="upload-caption">Caption</label>
+      <textarea id="upload-caption" name="caption" maxlength="300" placeholder="Write a caption…"></textarea>
       <button class="primary" type="submit" id="upload-btn">Post</button>
-      <progress id="upload-progress" max="100" value="0" class="hidden"></progress>
-      <p class="error" id="upload-error"></p>
+      <progress id="upload-progress" max="100" value="0" class="hidden" aria-label="Upload progress"></progress>
+      <p class="error" id="upload-error" role="alert"></p>
     </form>
   </section>
 
@@ -75,7 +81,7 @@
       <h3>Invite code</h3>
       <p class="muted">New members need this to join. Changing it doesn’t affect people who already joined.</p>
       <form id="invite-form" class="row">
-        <input name="code" minlength="4" maxlength="64" autocomplete="off" required>
+        <input name="code" minlength="6" maxlength="64" autocomplete="off" required aria-label="Invite code">
         <button class="primary">Save</button>
       </form>
     </div>
@@ -87,30 +93,43 @@
 
   <!-- Bottom nav -->
   <nav id="nav" class="nav hidden">
-    <button data-go="feed" class="active">🏠<span>Home</span></button>
-    <button data-go="upload" class="plus"><b>＋</b></button>
-    <button data-go="profile">👤<span>Me</span></button>
+    <button data-go="feed" class="active"><span aria-hidden="true">🏠</span><span>Home</span></button>
+    <button data-go="upload" class="plus" aria-label="New video"><b aria-hidden="true">＋</b></button>
+    <button data-go="profile"><span aria-hidden="true">👤</span><span>Me</span></button>
   </nav>
 
   <!-- Comments sheet -->
   <div id="sheet-backdrop" class="backdrop hidden"></div>
-  <div id="sheet" class="sheet">
-    <div class="sheet-head"><span id="sheet-title">Comments</span><button id="sheet-close">✕</button></div>
-    <div id="comment-list" class="comment-list"></div>
+  <div id="sheet" class="sheet" role="dialog" aria-modal="true" aria-labelledby="sheet-title">
+    <div class="sheet-head"><span id="sheet-title">Comments</span><button id="sheet-close" aria-label="Close comments">✕</button></div>
+    <div id="comment-list" class="comment-list" aria-live="polite"></div>
     <form id="comment-form" class="comment-form">
-      <input name="body" maxlength="500" placeholder="Add a comment…" autocomplete="off">
+      <input name="body" maxlength="500" placeholder="Add a comment…" autocomplete="off" aria-label="Add a comment">
       <button class="primary">Send</button>
     </form>
   </div>
 
   <!-- Admin: per-member action menu (opened from "⋯" in The Ten list) -->
   <div id="menu-backdrop" class="backdrop hidden"></div>
-  <div id="menu" class="sheet menu-sheet" role="dialog" aria-labelledby="menu-title">
+  <div id="menu" class="sheet menu-sheet" role="dialog" aria-modal="true" aria-labelledby="menu-title">
     <div class="sheet-head"><span id="menu-title"></span><button id="menu-close" aria-label="Close">✕</button></div>
     <div id="menu-body" class="menu-body"></div>
   </div>
 
-  <div id="toast" class="toast"></div>
+  <!-- Admin: one-time password after a reset -->
+  <dialog id="secret" class="secret" aria-labelledby="secret-title">
+    <form method="dialog">
+      <h3 id="secret-title"></h3>
+      <p class="muted">Send it to them now. It won’t be shown again.</p>
+      <div class="row">
+        <input id="secret-value" readonly aria-label="New password">
+        <button type="button" class="ghost" id="secret-copy">Copy</button>
+      </div>
+      <button class="primary">Done</button>
+    </form>
+  </dialog>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
   <script src="/app.js"></script>
 </body>
 </html>

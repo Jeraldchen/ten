@@ -9,25 +9,35 @@ const multer = require('multer');
 const crypto = require('node:crypto');
 const path = require('node:path');
 const fs = require('node:fs');
+const { promisify } = require('node:util');
 const { createClient } = require('@libsql/client');
-const { del: deleteBlob, head: headBlob, issueSignedToken, presignUrl } = require('@vercel/blob');
+const { del: deleteBlob, head: headBlob, list: listBlobs, issueSignedToken, presignUrl } = require('@vercel/blob');
 const { handleUploadPresigned } = require('@vercel/blob/client');
 
 // Starting invite code. Once the admin changes it in the app, the new code is
-// stored in the database and takes priority over this.
-const INVITE_CODE = process.env.INVITE_CODE || 'ten-friends';
+// stored in the database and takes priority over this. On Vercel there is no
+// public fallback: without INVITE_CODE (or a code set in the app), joining is closed.
+const INVITE_CODE = process.env.INVITE_CODE || (process.env.VERCEL ? null : 'ten-friends');
 // The member with this username is the admin (case-insensitive). Unset = no admin.
 const ADMIN_USERNAME = (process.env.ADMIN_USERNAME || '').trim().toLowerCase();
 const MAX_USERS = 10;
-const MAX_VIDEO_BYTES = 100 * 1024 * 1024;
-const VIDEO_TYPES = ['video/mp4', 'video/webm', 'video/quicktime'];
+const MAX_VIDEO_MB = 100;
+const MAX_VIDEO_BYTES = MAX_VIDEO_MB * 1024 * 1024;
+const EXT_BY_TYPE = { 'video/mp4': '.mp4', 'video/webm': '.webm', 'video/quicktime': '.mov' };
+const VIDEO_TYPES = Object.keys(EXT_BY_TYPE);
+const CAPTION_MAX = 300;
+const COMMENT_MAX = 500;
+const BIO_MAX = 160;
+const HOUR_MS = 3600 * 1000;
 const SESSION_DAYS = 30;
 // Vercel Blob is used when the project has a Blob store connected. New stores
 // authenticate with BLOB_STORE_ID + Vercel's OIDC token; older ones with a
 // read-write token. The SDK handles either.
 const USE_BLOB = !!(process.env.BLOB_STORE_ID || process.env.BLOB_READ_WRITE_TOKEN);
 const BLOB_ACCESS = process.env.BLOB_ACCESS === 'public' ? 'public' : 'private';
-const VIEW_LINK_HOURS = 6;
+// Signed video links work without a login until they expire, so keep them short.
+// The feed fetches fresh links on every load.
+const VIEW_LINK_HOURS = 2;
 const UPLOAD_DIR = path.join(__dirname, 'uploads');
 
 // ---------- Database ----------
@@ -72,31 +82,75 @@ const ready = db.batch([
     user_id INTEGER NOT NULL,
     body TEXT NOT NULL,
     created_at TEXT NOT NULL DEFAULT (datetime('now')))`,
+  'CREATE INDEX IF NOT EXISTS sessions_user ON sessions (user_id)',
 ], 'write');
 
+const sha256 = s => crypto.createHash('sha256').update(String(s)).digest();
+// Constant-time comparison for secrets of any length.
+const sameSecret = (a, b) => crypto.timingSafeEqual(sha256(a), sha256(b));
+// Request bodies are untrusted JSON: anything that isn't a string counts as empty.
+const str = v => (typeof v === 'string' ? v : '');
+const isUniqueViolation = e => String(e?.message).includes('UNIQUE');
+
 // ---------- Passwords (scrypt, no extra dependency) ----------
-function hashPassword(pw) {
+// Async so hashing doesn't block other requests.
+const scrypt = promisify(crypto.scrypt);
+async function hashPassword(pw) {
   const salt = crypto.randomBytes(16);
-  return `${salt.toString('hex')}:${crypto.scryptSync(pw, salt, 64).toString('hex')}`;
+  return `${salt.toString('hex')}:${(await scrypt(pw, salt, 64)).toString('hex')}`;
 }
-function verifyPassword(pw, stored) {
+async function verifyPassword(pw, stored) {
   const [saltHex, hashHex] = stored.split(':');
-  const hash = crypto.scryptSync(pw, Buffer.from(saltHex, 'hex'), 64);
+  const hash = await scrypt(pw, Buffer.from(saltHex, 'hex'), 64);
   return crypto.timingSafeEqual(hash, Buffer.from(hashHex, 'hex'));
 }
+// Used when the username doesn't exist, so a failed login takes the same time
+// either way and doesn't reveal who is a member.
+let dummyHash = null;
+const getDummyHash = () => (dummyHash ??= hashPassword(crypto.randomBytes(16).toString('hex')));
+
+// ---------- Rate limiting ----------
+// Small in-memory fixed-window limiter. On Vercel each instance keeps its own
+// counts, so this slows guessing down rather than giving an exact global limit.
+function rateLimit({ windowMs, max, key }) {
+  const hits = new Map();
+  return (req, res, next) => {
+    const now = Date.now();
+    if (hits.size > 5000) for (const [k, e] of hits) if (e.reset <= now) hits.delete(k);
+    const k = key(req);
+    let e = hits.get(k);
+    if (!e || e.reset <= now) hits.set(k, (e = { n: 0, reset: now + windowMs }));
+    if (++e.n > max) {
+      res.setHeader('Retry-After', Math.ceil((e.reset - now) / 1000));
+      return res.status(429).json({ error: 'Too many attempts. Try again in a few minutes.' });
+    }
+    next();
+  };
+}
+const WINDOW_MS = 15 * 60 * 1000;
+const limitByIp = max => rateLimit({ windowMs: WINDOW_MS, max, key: req => req.ip });
+const limitLoginByName = rateLimit({
+  windowMs: WINDOW_MS, max: 10, key: req => str(req.body?.username).toLowerCase(),
+});
 
 // ---------- Sessions ----------
+// The cookie holds a random token; the database only stores its SHA-256 hash,
+// so a leaked database doesn't hand out live sessions.
 function parseCookies(header = '') {
   return Object.fromEntries(
     header.split(';').map(c => c.trim().split('=')).filter(p => p[0])
       .map(([k, ...v]) => [k, decodeURIComponent(v.join('='))]));
 }
+const hashToken = token => sha256(token).toString('hex');
 const isHttps = req => req.secure || req.headers['x-forwarded-proto'] === 'https';
 async function createSession(req, res, userId) {
   const token = crypto.randomBytes(32).toString('hex');
-  const expires = new Date(Date.now() + SESSION_DAYS * 864e5);
-  await run('INSERT INTO sessions (token, user_id, expires_at) VALUES (?, ?, ?)',
-    [token, userId, expires.toISOString()]);
+  const expires = new Date(Date.now() + SESSION_DAYS * 24 * HOUR_MS);
+  await db.batch([
+    { sql: 'DELETE FROM sessions WHERE expires_at <= ?', args: [new Date().toISOString()] },
+    { sql: 'INSERT INTO sessions (token, user_id, expires_at) VALUES (?, ?, ?)',
+      args: [hashToken(token), userId, expires.toISOString()] },
+  ], 'write');
   res.setHeader('Set-Cookie', `sid=${token}; HttpOnly; SameSite=Lax; Path=/; Expires=${expires.toUTCString()}${isHttps(req) ? '; Secure' : ''}`);
 }
 function clearSession(res) {
@@ -106,12 +160,12 @@ function requireAuth(req, res, next) {
   if (!req.user) return res.status(401).json({ error: 'Please log in' });
   next();
 }
-const isAdmin = user => !!(user && ADMIN_USERNAME && user.username.toLowerCase() === ADMIN_USERNAME);
-function requireAdmin(req, res, next) {
-  if (!req.user) return res.status(401).json({ error: 'Please log in' });
+const isAdminName = name => !!ADMIN_USERNAME && name.toLowerCase() === ADMIN_USERNAME;
+const isAdmin = user => !!user && isAdminName(user.username);
+const requireAdmin = [requireAuth, (req, res, next) => {
   if (!isAdmin(req.user)) return res.status(403).json({ error: 'Admins only' });
   next();
-}
+}];
 // Express 4 doesn't catch errors from async handlers; this forwards them.
 const h = fn => (req, res, next) => Promise.resolve(fn(req, res, next)).catch(next);
 
@@ -125,9 +179,9 @@ const BLOB_PREFIX = 'blob:';
 let readTokenPromise = null;
 async function readToken() {
   const current = readTokenPromise && await readTokenPromise.catch(() => null);
-  if (current && current.validUntil - Date.now() > 60 * 60 * 1000) return current;
+  if (current && current.validUntil - Date.now() > HOUR_MS) return current;
   readTokenPromise = issueSignedToken({
-    pathname: '*', operations: ['get', 'head'], validUntil: Date.now() + VIEW_LINK_HOURS * 3600 * 1000,
+    pathname: '*', operations: ['get', 'head'], validUntil: Date.now() + VIEW_LINK_HOURS * HOUR_MS,
   });
   return readTokenPromise;
 }
@@ -143,7 +197,20 @@ async function removeMedia(filename) {
   try {
     if (filename.startsWith(BLOB_PREFIX)) await deleteBlob(filename.slice(BLOB_PREFIX.length));
     else await fs.promises.rm(path.join(UPLOAD_DIR, filename), { force: true });
-  } catch (e) { console.error('Could not delete media', filename, e.message); }
+  } catch (e) { console.error('Could not delete media', e.message); }
+}
+// Removes every Blob file under videos/<id>/, including uploads that never
+// became a post (e.g. the tab was closed between upload and posting).
+async function removeUserUploads(userId) {
+  if (!USE_BLOB) return;
+  try {
+    let cursor;
+    do {
+      const page = await listBlobs({ prefix: `videos/${userId}/`, cursor });
+      if (page.blobs.length) await deleteBlob(page.blobs.map(b => b.url));
+      cursor = page.hasMore ? page.cursor : undefined;
+    } while (cursor);
+  } catch (e) { console.error('Could not delete uploads', e.message); }
 }
 // Uploads must go to videos/<your user id>/<random id>.<ext>, so people can't
 // write into (or attach) someone else's files.
@@ -152,15 +219,26 @@ const isOwnBlobPath = (pathname, userId) =>
 
 // ---------- App ----------
 const app = express();
+app.disable('x-powered-by');
+// On Vercel, the client IP (for rate limiting) comes from the proxy's X-Forwarded-For.
+app.set('trust proxy', process.env.VERCEL ? 1 : false);
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'DENY');
+  res.setHeader('Content-Security-Policy', "frame-ancestors 'none'");
+  res.setHeader('Referrer-Policy', 'same-origin');
+  next();
+});
 app.use(express.json());
 app.use(h(async (req, _res, next) => {
   await ready;
   req.user = null;
   const token = parseCookies(req.headers.cookie).sid;
   if (token) {
+    const tokenHash = hashToken(token);
     const row = await get(`SELECT u.id, u.username, u.bio FROM sessions s JOIN users u ON u.id = s.user_id
-      WHERE s.token = ? AND s.expires_at > ?`, [token, new Date().toISOString()]);
-    if (row) { req.user = { id: Number(row.id), username: row.username, bio: row.bio }; req.token = token; }
+      WHERE s.token = ? AND s.expires_at > ?`, [tokenHash, new Date().toISOString()]);
+    if (row) { req.user = { id: Number(row.id), username: row.username, bio: row.bio }; req.tokenHash = tokenHash; }
   }
   next();
 }));
@@ -179,53 +257,80 @@ async function getInviteCode() {
   return row ? row.value : INVITE_CODE;
 }
 
+// Deletes videos matching `where` (with args) plus their likes, comments and
+// files. Returns the batch statements so callers can add their own.
+async function videoDeletes(where, args) {
+  const files = await all(`SELECT filename FROM videos WHERE ${where}`, args);
+  const ids = `SELECT id FROM videos WHERE ${where}`;
+  return {
+    files,
+    statements: [
+      { sql: `DELETE FROM likes WHERE video_id IN (${ids})`, args },
+      { sql: `DELETE FROM comments WHERE video_id IN (${ids})`, args },
+      { sql: `DELETE FROM videos WHERE ${where}`, args },
+    ],
+  };
+}
+
 // Removes a member and everything they made: videos (and their files), likes,
 // comments, and sessions. Frees their seat.
 async function deleteUser(id) {
-  const files = await all('SELECT filename FROM videos WHERE user_id = ?', [id]);
-  const mine = 'SELECT id FROM videos WHERE user_id = ?';
+  const { files, statements } = await videoDeletes('user_id = ?', [id]);
   await db.batch([
-    { sql: `DELETE FROM likes WHERE user_id = ? OR video_id IN (${mine})`, args: [id, id] },
-    { sql: `DELETE FROM comments WHERE user_id = ? OR video_id IN (${mine})`, args: [id, id] },
-    { sql: 'DELETE FROM videos WHERE user_id = ?', args: [id] },
+    ...statements,
+    { sql: 'DELETE FROM likes WHERE user_id = ?', args: [id] },
+    { sql: 'DELETE FROM comments WHERE user_id = ?', args: [id] },
     { sql: 'DELETE FROM sessions WHERE user_id = ?', args: [id] },
     { sql: 'DELETE FROM users WHERE id = ?', args: [id] },
   ], 'write');
   await Promise.all(files.map(f => removeMedia(f.filename)));
+  await removeUserUploads(id);
 }
 
-app.get('/api/config', (_req, res) => res.json({ blob: USE_BLOB, blobAccess: BLOB_ACCESS, maxVideoBytes: MAX_VIDEO_BYTES }));
+app.get('/api/config', (_req, res) => res.json({
+  blob: USE_BLOB, blobAccess: BLOB_ACCESS, maxVideoBytes: MAX_VIDEO_BYTES, maxVideoMb: MAX_VIDEO_MB,
+  maxMembers: MAX_USERS, captionMax: CAPTION_MAX, commentMax: COMMENT_MAX, bioMax: BIO_MAX,
+}));
 
 // ----- Auth -----
-app.post('/api/register', h(async (req, res) => {
-  const { username = '', password = '', invite = '' } = req.body || {};
-  if (invite.trim() !== await getInviteCode()) return res.status(403).json({ error: 'Wrong invite code' });
+app.post('/api/register', limitByIp(10), h(async (req, res) => {
+  const username = str(req.body?.username), password = str(req.body?.password), invite = str(req.body?.invite);
+  const code = await getInviteCode();
+  if (!code) return res.status(403).json({ error: 'Joining is closed until the owner sets an invite code' });
+  if (!sameSecret(invite.trim(), code)) return res.status(403).json({ error: 'Wrong invite code' });
   if (!USERNAME_RE.test(username)) return res.status(400).json({ error: USERNAME_HINT });
+  // Admin rights follow ADMIN_USERNAME, so nobody may register that name. The
+  // owner joins first and sets ADMIN_USERNAME afterwards (see README).
+  if (isAdminName(username)) return res.status(400).json({ error: 'That name is reserved for the admin' });
   if (password.length < 6) return res.status(400).json({ error: 'Password must be at least 6 characters' });
-  const { n } = await get('SELECT COUNT(*) AS n FROM users');
-  if (n >= MAX_USERS) return res.status(403).json({ error: `Ten is full — all ${MAX_USERS} spots are taken` });
+  const full = () => res.status(403).json({ error: `Ten is full — all ${MAX_USERS} spots are taken` });
+  if (Number((await get('SELECT COUNT(*) AS n FROM users')).n) >= MAX_USERS) return full();
   try {
-    const r = await run('INSERT INTO users (username, password_hash) VALUES (?, ?)', [username, hashPassword(password)]);
+    // Check the seat count and insert in one statement, so simultaneous
+    // sign-ups can't push the group past MAX_USERS.
+    const r = await run(`INSERT INTO users (username, password_hash)
+      SELECT ?, ? WHERE (SELECT COUNT(*) FROM users) < ?`, [username, await hashPassword(password), MAX_USERS]);
+    if (!r.rowsAffected) return full();
     const id = Number(r.lastInsertRowid);
     await createSession(req, res, id);
     res.json({ id, username });
   } catch (e) {
-    if (String(e.message).includes('UNIQUE')) return res.status(409).json({ error: 'Username taken' });
+    if (isUniqueViolation(e)) return res.status(409).json({ error: 'Username taken' });
     throw e;
   }
 }));
 
-app.post('/api/login', h(async (req, res) => {
-  const { username = '', password = '' } = req.body || {};
+app.post('/api/login', limitByIp(30), limitLoginByName, h(async (req, res) => {
+  const username = str(req.body?.username), password = str(req.body?.password);
   const u = await get('SELECT * FROM users WHERE username = ?', [username]);
-  if (!u || !verifyPassword(password, u.password_hash))
-    return res.status(401).json({ error: 'Wrong username or password' });
+  const ok = await verifyPassword(password, u ? u.password_hash : await getDummyHash());
+  if (!u || !ok) return res.status(401).json({ error: 'Wrong username or password' });
   await createSession(req, res, Number(u.id));
   res.json({ id: Number(u.id), username: u.username });
 }));
 
 app.post('/api/logout', h(async (req, res) => {
-  if (req.token) await run('DELETE FROM sessions WHERE token = ?', [req.token]);
+  if (req.tokenHash) await run('DELETE FROM sessions WHERE token = ?', [req.tokenHash]);
   clearSession(res);
   res.json({ ok: true });
 }));
@@ -281,10 +386,7 @@ app.post('/api/blob-upload', requireAuth, h(async (req, res) => {
 const localUpload = USE_BLOB ? null : multer({
   storage: multer.diskStorage({
     destination: UPLOAD_DIR,
-    filename: (_req, file, cb) => {
-      const ext = { 'video/mp4': '.mp4', 'video/webm': '.webm', 'video/quicktime': '.mov' }[file.mimetype];
-      cb(null, crypto.randomBytes(12).toString('hex') + ext);
-    },
+    filename: (_req, file, cb) => cb(null, crypto.randomBytes(12).toString('hex') + EXT_BY_TYPE[file.mimetype]),
   }),
   limits: { fileSize: MAX_VIDEO_BYTES },
   fileFilter: (_req, file, cb) => cb(null, VIDEO_TYPES.includes(file.mimetype)),
@@ -304,49 +406,53 @@ h(async (req, res) => {
     if (!req.file) return res.status(400).json({ error: 'Please choose an MP4, WebM or MOV video' });
     filename = req.file.filename;
   }
-  const caption = String(req.body.caption || '').slice(0, 300);
+  const caption = str(req.body?.caption).slice(0, CAPTION_MAX);
   const r = await run('INSERT INTO videos (user_id, filename, caption) VALUES (?, ?, ?)', [req.user.id, filename, caption]);
   res.json(await getVideo(req.user.id, Number(r.lastInsertRowid)));
 }));
 
-// The owner can change their own video; with allowAdmin, the admin can too
-// (used for removing posts — the admin can delete but not rewrite captions).
-async function ownVideo(req, res, { allowAdmin = false } = {}) {
-  const v = await get('SELECT * FROM videos WHERE id = ?', [req.params.id]);
-  if (!v) { res.status(404).json({ error: 'Video not found' }); return null; }
-  if (Number(v.user_id) !== req.user.id && !(allowAdmin && isAdmin(req.user))) {
-    res.status(403).json({ error: 'Not your video' }); return null;
+// Loads the row with id req.params.id from `table` if the logged-in member
+// owns it; with allowAdmin, the admin passes too (used for removing posts and
+// comments — the admin can delete but not rewrite them). Otherwise it sends
+// 404/403 and returns null.
+async function findOwned(req, res, table, label, { allowAdmin = false } = {}) {
+  const row = await get(`SELECT * FROM ${table} WHERE id = ?`, [req.params.id]);
+  if (!row) { res.status(404).json({ error: `${label} not found` }); return null; }
+  if (Number(row.user_id) !== req.user.id && !(allowAdmin && isAdmin(req.user))) {
+    res.status(403).json({ error: `Not your ${label.toLowerCase()}` }); return null;
   }
-  return v;
+  return row;
 }
+const ownVideo = (req, res, opts) => findOwned(req, res, 'videos', 'Video', opts);
+const ownComment = (req, res, opts) => findOwned(req, res, 'comments', 'Comment', opts);
 
 app.patch('/api/videos/:id', requireAuth, h(async (req, res) => {
   const v = await ownVideo(req, res); if (!v) return;
-  const caption = String(req.body.caption ?? '').slice(0, 300);
+  const caption = str(req.body?.caption).slice(0, CAPTION_MAX);
   await run('UPDATE videos SET caption = ? WHERE id = ?', [caption, v.id]);
   res.json(await getVideo(req.user.id, v.id));
 }));
 
 app.delete('/api/videos/:id', requireAuth, h(async (req, res) => {
   const v = await ownVideo(req, res, { allowAdmin: true }); if (!v) return;
-  await db.batch([
-    { sql: 'DELETE FROM likes WHERE video_id = ?', args: [v.id] },
-    { sql: 'DELETE FROM comments WHERE video_id = ?', args: [v.id] },
-    { sql: 'DELETE FROM videos WHERE id = ?', args: [v.id] },
-  ], 'write');
-  await removeMedia(v.filename);
+  const { files, statements } = await videoDeletes('id = ?', [v.id]);
+  await db.batch(statements, 'write');
+  await Promise.all(files.map(f => removeMedia(f.filename)));
   res.json({ ok: true });
 }));
 
 // ----- Likes -----
 const videoExists = async id => !!(await get('SELECT 1 FROM videos WHERE id = ?', [id]));
-const likeCount = async id => ({ likes: Number((await get('SELECT COUNT(*) AS n FROM likes WHERE video_id = ?', [id])).n) });
-app.post('/api/videos/:id/like', requireAuth, h(async (req, res) => {
+const requireVideo = h(async (req, res, next) => {
   if (!await videoExists(req.params.id)) return res.status(404).json({ error: 'Video not found' });
+  next();
+});
+const likeCount = async id => ({ likes: Number((await get('SELECT COUNT(*) AS n FROM likes WHERE video_id = ?', [id])).n) });
+app.post('/api/videos/:id/like', requireAuth, requireVideo, h(async (req, res) => {
   await run('INSERT OR IGNORE INTO likes (user_id, video_id) VALUES (?, ?)', [req.user.id, req.params.id]);
   res.json(await likeCount(req.params.id));
 }));
-app.delete('/api/videos/:id/like', requireAuth, h(async (req, res) => {
+app.delete('/api/videos/:id/like', requireAuth, requireVideo, h(async (req, res) => {
   await run('DELETE FROM likes WHERE user_id = ? AND video_id = ?', [req.user.id, req.params.id]);
   res.json(await likeCount(req.params.id));
 }));
@@ -356,28 +462,21 @@ const COMMENT_SELECT = `SELECT c.id, c.body, c.created_at, c.user_id, u.username
   FROM comments c JOIN users u ON u.id = c.user_id`;
 const shapeComment = c => ({ ...c, id: Number(c.id), user_id: Number(c.user_id) });
 const getComment = async id => shapeComment(await get(`${COMMENT_SELECT} WHERE c.id = ?`, [id]));
+const commentBody = req => str(req.body?.body).trim().slice(0, COMMENT_MAX);
 
-app.get('/api/videos/:id/comments', requireAuth, h(async (req, res) => {
+app.get('/api/videos/:id/comments', requireAuth, requireVideo, h(async (req, res) => {
   res.json((await all(`${COMMENT_SELECT} WHERE c.video_id = ? ORDER BY c.id`, [req.params.id])).map(shapeComment));
 }));
 app.post('/api/videos/:id/comments', requireAuth, h(async (req, res) => {
-  const body = String(req.body.body || '').trim().slice(0, 500);
+  const body = commentBody(req);
   if (!body) return res.status(400).json({ error: 'Comment is empty' });
   if (!await videoExists(req.params.id)) return res.status(404).json({ error: 'Video not found' });
   const r = await run('INSERT INTO comments (video_id, user_id, body) VALUES (?, ?, ?)', [req.params.id, req.user.id, body]);
   res.json(await getComment(Number(r.lastInsertRowid)));
 }));
-async function ownComment(req, res, { allowAdmin = false } = {}) {
-  const c = await get('SELECT * FROM comments WHERE id = ?', [req.params.id]);
-  if (!c) { res.status(404).json({ error: 'Comment not found' }); return null; }
-  if (Number(c.user_id) !== req.user.id && !(allowAdmin && isAdmin(req.user))) {
-    res.status(403).json({ error: 'Not your comment' }); return null;
-  }
-  return c;
-}
 app.patch('/api/comments/:id', requireAuth, h(async (req, res) => {
   const c = await ownComment(req, res); if (!c) return;
-  const body = String(req.body.body || '').trim().slice(0, 500);
+  const body = commentBody(req);
   if (!body) return res.status(400).json({ error: 'Comment is empty' });
   await run('UPDATE comments SET body = ? WHERE id = ?', [body, c.id]);
   res.json(await getComment(c.id));
@@ -396,11 +495,14 @@ app.get('/api/users', requireAuth, h(async (_req, res) => {
   res.json(rows.map(u => ({ ...u, id: Number(u.id), videos: Number(u.videos) })));
 }));
 app.patch('/api/me', requireAuth, h(async (req, res) => {
-  const bio = String(req.body.bio ?? '').slice(0, 160);
+  const bio = str(req.body?.bio).slice(0, BIO_MAX);
   await run('UPDATE users SET bio = ? WHERE id = ?', [bio, req.user.id]);
   res.json({ ...req.user, bio });
 }));
 app.delete('/api/me', requireAuth, h(async (req, res) => {
+  // If the admin account were deleted, anyone could later claim its name.
+  if (isAdmin(req.user))
+    return res.status(400).json({ error: 'The admin account can’t be deleted. Unset ADMIN_USERNAME first.' });
   await deleteUser(req.user.id);
   clearSession(res);
   res.json({ ok: true });
@@ -420,8 +522,8 @@ app.get('/api/admin', requireAdmin, h(async (_req, res) => {
 }));
 
 app.put('/api/admin/invite', requireAdmin, h(async (req, res) => {
-  const code = String(req.body?.code ?? '').trim();
-  if (code.length < 4 || code.length > 64) return res.status(400).json({ error: 'Invite code must be 4–64 characters' });
+  const code = str(req.body?.code).trim();
+  if (code.length < 6 || code.length > 64) return res.status(400).json({ error: 'Invite code must be 6–64 characters' });
   await run(`INSERT INTO settings (key, value) VALUES ('invite_code', ?)
     ON CONFLICT(key) DO UPDATE SET value = excluded.value`, [code]);
   res.json({ inviteCode: code });
@@ -439,22 +541,23 @@ async function targetUser(req, res) {
 app.patch('/api/admin/users/:id', requireAdmin, h(async (req, res) => {
   const u = await targetUser(req, res); if (!u) return;
   const { username, bio, resetPassword } = req.body || {};
+  if ((username !== undefined && typeof username !== 'string') || (bio !== undefined && typeof bio !== 'string'))
+    return res.status(400).json({ error: 'Username and bio must be text' });
   const result = {};
   if (username !== undefined && username !== u.username) {
     if (!USERNAME_RE.test(username)) return res.status(400).json({ error: USERNAME_HINT });
     // Admin status is tied to ADMIN_USERNAME, so renaming the admin would lock you out.
     if (isAdmin(u)) return res.status(400).json({ error: 'Can’t rename the admin account (it would lose admin access). Change ADMIN_USERNAME first.' });
-    if (ADMIN_USERNAME && username.toLowerCase() === ADMIN_USERNAME)
-      return res.status(400).json({ error: 'That name is reserved for the admin' });
+    if (isAdminName(username)) return res.status(400).json({ error: 'That name is reserved for the admin' });
     try { await run('UPDATE users SET username = ? WHERE id = ?', [username, u.id]); }
     catch (e) {
-      if (String(e.message).includes('UNIQUE')) return res.status(409).json({ error: 'Username taken' });
+      if (isUniqueViolation(e)) return res.status(409).json({ error: 'Username taken' });
       throw e;
     }
     result.username = username;
   }
   if (bio !== undefined) {
-    result.bio = String(bio).slice(0, 160);
+    result.bio = bio.slice(0, BIO_MAX);
     await run('UPDATE users SET bio = ? WHERE id = ?', [result.bio, u.id]);
   }
   if (resetPassword) {
@@ -462,7 +565,7 @@ app.patch('/api/admin/users/:id', requireAdmin, h(async (req, res) => {
     const alphabet = 'abcdefghjkmnpqrstuvwxyz23456789';
     result.newPassword = Array.from(crypto.randomBytes(10), b => alphabet[b % alphabet.length]).join('');
     await db.batch([
-      { sql: 'UPDATE users SET password_hash = ? WHERE id = ?', args: [hashPassword(result.newPassword), u.id] },
+      { sql: 'UPDATE users SET password_hash = ? WHERE id = ?', args: [await hashPassword(result.newPassword), u.id] },
       { sql: 'DELETE FROM sessions WHERE user_id = ?', args: [u.id] },
     ], 'write');
   }
@@ -471,16 +574,22 @@ app.patch('/api/admin/users/:id', requireAdmin, h(async (req, res) => {
 
 app.delete('/api/admin/users/:id', requireAdmin, h(async (req, res) => {
   const u = await targetUser(req, res); if (!u) return;
-  if (u.id === req.user.id) return res.status(400).json({ error: 'Use “Delete account” on your own profile to remove yourself' });
+  if (u.id === req.user.id) return res.status(400).json({ error: 'The admin account can’t be deleted' });
   await deleteUser(u.id);
   res.json({ ok: true });
 }));
 
-// Errors (e.g. file too large) come back as JSON
+// Errors come back as JSON. Client mistakes (bad JSON, wrong upload field,
+// file too large) keep their 4xx status; anything else is a 500.
 app.use((err, _req, res, _next) => {
-  const status = err.code === 'LIMIT_FILE_SIZE' ? 413 : 500;
-  res.status(status).json({ error: status === 413 ? 'Video is over 100 MB' : 'Something went wrong' });
-  if (status === 500) console.error(err);
+  if (err instanceof multer.MulterError) {
+    if (err.code === 'LIMIT_FILE_SIZE') return res.status(413).json({ error: `Video is over ${MAX_VIDEO_MB} MB` });
+    return res.status(400).json({ error: 'Send one video in the "video" field' });
+  }
+  const status = err.status || err.statusCode;
+  if (status >= 400 && status < 500) return res.status(status).json({ error: status === 413 ? 'Request is too large' : 'Bad request' });
+  console.error(err);
+  res.status(500).json({ error: 'Something went wrong' });
 });
 
 module.exports = app;

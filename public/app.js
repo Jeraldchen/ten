@@ -40,9 +40,11 @@ function go(name, opts = {}) {
   document.querySelectorAll('.nav button').forEach(b =>
     b.classList.toggle('active', b.dataset.go === name && !(name === 'profile' && opts.user && opts.user !== state.me.username)));
   if (name !== 'feed') pauseAll();
-  if (name === 'feed') loadFeed(opts.focus);
-  if (name === 'profile') loadProfile(opts.user || state.me.username);
-  if (name === 'admin') loadAdmin();
+  const load = name === 'feed' ? loadFeed(opts.focus)
+    : name === 'profile' ? loadProfile(opts.user || state.me.username)
+    : name === 'admin' ? loadAdmin() : null;
+  // A failed load shouldn't leave a silent blank screen.
+  load?.catch(err => toast(err.message === 'Failed to fetch' ? 'You’re offline. Try again.' : err.message));
 }
 document.addEventListener('click', e => {
   const b = e.target.closest('[data-go]');
@@ -63,7 +65,10 @@ async function showAuth() {
 }
 document.querySelectorAll('.tab').forEach(t => t.addEventListener('click', () => {
   state.mode = t.dataset.mode;
-  document.querySelectorAll('.tab').forEach(x => x.classList.toggle('active', x === t));
+  document.querySelectorAll('.tab').forEach(x => {
+    x.classList.toggle('active', x === t);
+    x.setAttribute('aria-selected', String(x === t));
+  });
   $('.register-only').classList.toggle('hidden', state.mode !== 'register');
   $('#auth-submit').textContent = state.mode === 'register' ? 'Join Ten' : 'Log in';
   $('#auth-form [name=password]').autocomplete = state.mode === 'register' ? 'new-password' : 'current-password';
@@ -103,8 +108,11 @@ async function loadFeed(focusId) {
   observer?.disconnect();
   observer = new IntersectionObserver(entries => entries.forEach(en => {
     const v = en.target.querySelector('video');
-    if (en.isIntersecting) { v.muted = state.muted; v.play().catch(() => {}); }
-    else { v.pause(); v.currentTime = 0; }
+    if (en.isIntersecting) {
+      state.current = en.target;
+      v.muted = state.muted; v.play().catch(() => {});
+      en.target.querySelector('.paused').classList.add('hidden');
+    } else { v.pause(); v.currentTime = 0; }
   }), { root: feed, threshold: 0.6 });
   feed.querySelectorAll('.clip').forEach(c => { observer.observe(c); fitVideo(c); });
   if (focusId) feed.querySelector(`[data-id="${focusId}"]`)?.scrollIntoView();
@@ -132,25 +140,28 @@ function fitVideo(clip) {
 function clipHTML(v) {
   const mine = v.user_id === state.me.id;
   return `
-  <article class="clip" data-id="${v.id}">
+  <article class="clip" data-id="${v.id}" aria-label="Video by @${esc(v.username)}">
     <canvas class="clip-bg" width="90" height="160"></canvas>
     <video src="${v.url}" loop playsinline preload="metadata" muted></video>
-    <div class="paused hidden">▶</div>
+    <div class="paused hidden" aria-hidden="true">▶</div>
     <div class="shade"></div>
     <div class="meta">
-      <div class="who" data-user="${esc(v.username)}">@${esc(v.username)} <span class="when">· ${ago(v.created_at)}</span></div>
+      <button class="who" data-user="${esc(v.username)}">@${esc(v.username)} <span class="when">· ${ago(v.created_at)}</span></button>
       <div class="caption">${esc(v.caption)}</div>
     </div>
     <div class="rail">
-      <button class="profile-btn" data-user="${esc(v.username)}">${avatar(v.username)}</button>
-      <button class="like ${v.liked ? 'on' : ''}">${v.liked ? '❤️' : '🤍'}<span>${v.likes}</span></button>
-      <button class="comment-btn">💬<span>${v.comments}</span></button>
-      ${mine ? `<button class="edit-btn" title="Edit caption">✏️<span>Edit</span></button>
-                <button class="delete-btn" title="Delete video">🗑️<span>Delete</span></button>`
-        : state.me.isAdmin ? `<button class="delete-btn" title="Remove this video (admin)">🛡️<span>Remove</span></button>` : ''}
+      <button class="profile-btn" data-user="${esc(v.username)}" aria-label="@${esc(v.username)}'s profile">${avatar(v.username)}</button>
+      ${likeButton(v)}
+      <button class="comment-btn" aria-label="Comments, ${v.comments}"><span aria-hidden="true">💬</span><span aria-hidden="true">${v.comments}</span></button>
+      ${mine ? `<button class="edit-btn" title="Edit caption"><span aria-hidden="true">✏️</span><span>Edit</span></button>
+                <button class="delete-btn" title="Delete video"><span aria-hidden="true">🗑️</span><span>Delete</span></button>`
+        : state.me.isAdmin ? `<button class="delete-btn" title="Remove this video (admin)" aria-label="Remove this video (admin)"><span aria-hidden="true">🛡️</span><span>Remove</span></button>` : ''}
     </div>
   </article>`;
 }
+
+const likeInner = v => `<span aria-hidden="true">${v.liked ? '❤️' : '🤍'}</span><span aria-hidden="true">${v.likes}</span>`;
+const likeButton = v => `<button class="like ${v.liked ? 'on' : ''}" aria-pressed="${v.liked}" aria-label="Like, ${v.likes}">${likeInner(v)}</button>`;
 
 const findVideo = id => state.videos.find(v => v.id === Number(id));
 
@@ -163,7 +174,9 @@ async function toggleLike(clip, forceOn = false) {
     Object.assign(v, { liked: on, likes });
     const btn = clip.querySelector('.like');
     btn.classList.toggle('on', on);
-    btn.innerHTML = `${on ? '❤️' : '🤍'}<span>${likes}</span>`;
+    btn.setAttribute('aria-pressed', String(on));
+    btn.setAttribute('aria-label', `Like, ${likes}`);
+    btn.innerHTML = likeInner(v);
     btn.classList.remove('pop'); void btn.offsetWidth; btn.classList.add('pop');
   } catch (err) { toast(err.message); }
 }
@@ -194,7 +207,12 @@ $('#feed').addEventListener('click', async e => {
     if (!confirm(msg)) return;
     try {
       await api(`/api/videos/${v.id}`, { method: 'DELETE' });
-      toast('Video deleted'); loadFeed();
+      toast('Video deleted');
+      // Remove just this clip so the feed keeps its place.
+      observer?.unobserve(clip);
+      clip.remove();
+      state.videos = state.videos.filter(x => x.id !== v.id);
+      $('#feed-empty').classList.toggle('hidden', state.videos.length > 0);
     } catch (err) { toast(err.message); }
     return;
   }
@@ -208,30 +226,67 @@ $('#feed').addEventListener('click', async e => {
     clip.appendChild(heart); setTimeout(() => heart.remove(), 700);
     return;
   }
-  tapTimer = setTimeout(() => {
-    tapTimer = null;
-    const video = clip.querySelector('video');
-    if (video.paused) video.play(); else video.pause();
-    clip.querySelector('.paused').classList.toggle('hidden', !video.paused);
-  }, 250);
+  tapTimer = setTimeout(() => { tapTimer = null; togglePlay(clip); }, 250);
+});
+function togglePlay(clip) {
+  const video = clip.querySelector('video');
+  if (video.paused) video.play().catch(() => {}); else video.pause();
+  clip.querySelector('.paused').classList.toggle('hidden', !video.paused);
+}
+
+// Keyboard: Space/K plays or pauses, Up/Down (or J) moves between clips, L likes.
+document.addEventListener('keydown', e => {
+  if ($('#feed-screen').classList.contains('hidden') || $('#sheet').classList.contains('open')
+    || $('#menu').classList.contains('open') || e.target.closest?.('input, textarea, button, [contenteditable]')
+    || e.metaKey || e.ctrlKey || e.altKey) return;
+  const clip = state.current; if (!clip) return;
+  const step = dir => { e.preventDefault(); (dir > 0 ? clip.nextElementSibling : clip.previousElementSibling)?.scrollIntoView({ behavior: 'smooth' }); };
+  if (e.key === ' ' || e.key === 'k') { e.preventDefault(); togglePlay(clip); }
+  else if (e.key === 'ArrowDown' || e.key === 'j') step(1);
+  else if (e.key === 'ArrowUp') step(-1);
+  else if (e.key === 'l') toggleLike(clip);
 });
 
 $('#sound').addEventListener('click', () => {
   state.muted = !state.muted;
   $('#sound').textContent = state.muted ? '🔇' : '🔊';
+  $('#sound').setAttribute('aria-pressed', String(!state.muted));
   document.querySelectorAll('#feed video').forEach(v => v.muted = state.muted);
 });
 
 // ---------- comments ----------
+// Sheets remember what opened them, take focus, close on Escape, and give focus back.
+let sheetOpener = null;
+function openSheet(sheet, backdrop, focusEl) {
+  sheetOpener = document.activeElement;
+  sheet.classList.add('open'); backdrop.classList.remove('hidden');
+  setTimeout(() => focusEl?.focus(), 50);
+}
+function closeSheet(sheet, backdrop) {
+  if (!sheet.classList.contains('open')) return;
+  sheet.classList.remove('open'); backdrop.classList.add('hidden');
+  if (sheetOpener?.isConnected) sheetOpener.focus();
+  sheetOpener = null;
+}
+document.addEventListener('keydown', e => {
+  if (e.key !== 'Escape') return;
+  closeComments(); closeMenu();
+});
+
 async function openComments(video) {
   state.commentVideo = video;
-  $('#sheet').classList.add('open');
-  $('#sheet-backdrop').classList.remove('hidden');
-  await renderComments();
+  // Don't show the previous video's comments while these load.
+  $('#sheet-title').textContent = 'Comments';
+  $('#comment-list').innerHTML = '<p class="no-comments">Loading…</p>';
+  openSheet($('#sheet'), $('#sheet-backdrop'), $('#comment-form').body);
+  try { await renderComments(); }
+  catch (err) {
+    if (state.commentVideo === video)
+      $('#comment-list').innerHTML = `<p class="no-comments">Couldn’t load comments: ${esc(err.message)}</p>`;
+  }
 }
 function closeComments() {
-  $('#sheet').classList.remove('open');
-  $('#sheet-backdrop').classList.add('hidden');
+  closeSheet($('#sheet'), $('#sheet-backdrop'));
   state.commentVideo = null;
 }
 $('#sheet-close').addEventListener('click', closeComments);
@@ -240,10 +295,11 @@ $('#sheet-backdrop').addEventListener('click', closeComments);
 async function renderComments() {
   const v = state.commentVideo;
   const list = await api(`/api/videos/${v.id}/comments`);
+  if (state.commentVideo !== v) return; // sheet was closed or switched meanwhile
   v.comments = list.length;
   $('#sheet-title').textContent = `${list.length} comment${list.length === 1 ? '' : 's'}`;
-  const countEl = document.querySelector(`.clip[data-id="${v.id}"] .comment-btn span`);
-  if (countEl) countEl.textContent = list.length;
+  const btn = document.querySelector(`.clip[data-id="${v.id}"] .comment-btn`);
+  if (btn) { btn.lastElementChild.textContent = list.length; btn.setAttribute('aria-label', `Comments, ${list.length}`); }
   $('#comment-list').innerHTML = list.length ? list.map(c => `
     <div class="comment" data-id="${c.id}">
       ${avatar(c.username)}
@@ -257,14 +313,16 @@ async function renderComments() {
 }
 $('#comment-form').addEventListener('submit', async e => {
   e.preventDefault();
-  const input = e.target.body;
-  if (!input.value.trim()) return;
+  const input = e.target.body, send = e.submitter || e.target.querySelector('button');
+  if (!input.value.trim() || send.disabled) return;
+  send.disabled = true; // no double posts from a double tap
   try {
     await api(`/api/videos/${state.commentVideo.id}/comments`, { method: 'POST', body: { body: input.value } });
     input.value = '';
     await renderComments();
     $('#comment-list').scrollTop = 1e9;
   } catch (err) { toast(err.message); }
+  finally { send.disabled = false; }
 });
 $('#comment-list').addEventListener('click', async e => {
   const el = e.target.closest('.comment'); if (!el) return;
@@ -307,7 +365,8 @@ function uploadToServer(form, onProgress) {
 }
 // Vercel mode: upload straight to Vercel Blob, then save the post.
 async function uploadToBlob(file, caption, onProgress) {
-  const { uploadPresigned } = await import('https://cdn.jsdelivr.net/npm/@vercel/blob@2.9.0/dist/client.js/+esm');
+  // Bundled copy of the @vercel/blob client (npm run vendor), served from our own origin.
+  const { uploadPresigned } = await import('/vendor/blob-client.js');
   const ext = { 'video/mp4': '.mp4', 'video/webm': '.webm', 'video/quicktime': '.mov' }[file.type] || '.mp4';
   const pathname = `videos/${state.me.id}/${crypto.randomUUID()}${ext}`;
   await uploadPresigned(pathname, file, {
@@ -322,10 +381,10 @@ $('#upload-form').addEventListener('submit', async e => {
   e.preventDefault();
   const file = fileInput.files[0];
   if (!file) return ($('#upload-error').textContent = 'Choose a video first');
-  if (file.size > state.config.maxVideoBytes) return ($('#upload-error').textContent = 'Video is over 100 MB');
+  if (file.size > state.config.maxVideoBytes) return ($('#upload-error').textContent = `Video is over ${state.config.maxVideoMb} MB`);
   const btn = $('#upload-btn'), bar = $('#upload-progress');
   btn.disabled = true; bar.value = 0; bar.classList.remove('hidden'); $('#upload-error').textContent = '';
-  const onProgress = p => { bar.value = p; };
+  const onProgress = p => { bar.value = p; bar.setAttribute('aria-valuetext', `${Math.round(p)}%`); };
   try {
     const caption = e.target.caption.value;
     const data = state.config.blob
@@ -350,7 +409,7 @@ async function loadProfile(username) {
     api('/api/users'), api(`/api/videos?user=${encodeURIComponent(username)}`),
   ]);
   const u = users.find(x => x.username.toLowerCase() === username.toLowerCase());
-  if (!u) return toast('User not found');
+  if (!u) { toast('User not found'); if (username !== state.me.username) go('profile'); return; }
   const isMe = u.id === state.me.id;
   $('#profile-avatar').outerHTML = `<div class="avatar big" id="profile-avatar" style="background:${color(u.username)}">${esc(u.username[0])}</div>`;
   $('#profile-name').textContent = '@' + u.username;
@@ -359,15 +418,16 @@ async function loadProfile(username) {
     ${state.me.isAdmin ? '<button class="ghost" data-go="admin">🛡️ Admin</button>' : ''}
     <button class="ghost" id="edit-bio">Edit bio</button>
     <button class="ghost" id="logout">Log out</button>
-    <button class="ghost danger" id="delete-account">Delete account</button>`
+    ${state.me.isAdmin ? '' : '<button class="ghost danger" id="delete-account">Delete account</button>'}`
     : state.me.isAdmin ? `<div class="admin-bar" data-uid="${u.id}" data-name="${esc(u.username)}">
         <span class="admin-label">🛡️ Admin</span>${adminButtons(u)}</div>` : '';
   const likes = videos.reduce((n, v) => n + v.likes, 0);
   $('#profile-grid').innerHTML = videos.length
-    ? videos.map(v => `<div class="tile" data-id="${v.id}"><video src="${v.url}#t=0.1" muted preload="metadata"></video><span>❤️ ${v.likes}</span></div>`).join('')
+    ? videos.map(v => `<button class="tile" data-id="${v.id}" aria-label="Video${v.caption ? `: ${esc(v.caption.slice(0, 60))}` : ''}, ${v.likes} likes"><video src="${v.url}#t=0.1" muted preload="metadata" aria-hidden="true"></video><span aria-hidden="true">❤️ ${v.likes}</span></button>`).join('')
     : `<p class="grid-empty">${isMe ? 'You haven’t posted yet.' : 'No videos yet.'}</p>`;
   $('#profile-name').title = `${videos.length} videos · ${likes} likes`;
-  $('#member-count').textContent = `${users.length}/10`;
+  const max = state.config.maxMembers;
+  $('#member-count').textContent = `${users.length}/${max}`;
   $('#members').innerHTML = users.map(m => `
     <div class="member-row">
       <button class="member" data-member="${esc(m.username)}">${avatar(m.username)}
@@ -376,7 +436,7 @@ async function loadProfile(username) {
       ${state.me.isAdmin && m.id !== state.me.id
         ? `<button class="member-more" data-menu-uid="${m.id}" data-name="${esc(m.username)}" title="Manage @${esc(m.username)}" aria-label="Manage @${esc(m.username)}">⋯</button>` : ''}
     </div>`).join('') +
-    Array.from({ length: Math.max(0, 10 - users.length) }, () =>
+    Array.from({ length: Math.max(0, max - users.length) }, () =>
       `<div class="member empty-seat"><div class="avatar" style="background:#333">?</div><div><b>Open seat</b><small>Share the invite code</small></div></div>`).join('');
 }
 $('#profile-screen').addEventListener('click', async e => {
@@ -388,7 +448,7 @@ $('#profile-screen').addEventListener('click', async e => {
   if (m) return go('profile', { user: m.dataset.member });
   try {
     if (e.target.id === 'edit-bio') {
-      const bio = prompt('Your bio (160 characters)', state.me.bio || '');
+      const bio = prompt(`Your bio (${state.config.bioMax} characters)`, state.me.bio || '');
       if (bio === null) return;
       state.me = { ...state.me, ...await api('/api/me', { method: 'PATCH', body: { bio } }) };
       loadProfile(state.me.username);
@@ -447,7 +507,7 @@ async function adminAct(action, id, name) {
   if (action === 'reset') {
     if (!confirm(`Reset @${name}'s password? They'll be logged out everywhere and need the new password to log in.`)) return null;
     const { newPassword } = await patch({ resetPassword: true });
-    prompt(`New password for @${name}: copy it and send it to them. It won't be shown again.`, newPassword);
+    await showSecret(`New password for @${name}`, newPassword);
     if (id === state.me.id) { showAuth(); return null; }
     return { reset: true };
   }
@@ -487,9 +547,23 @@ function openMenu(id, name) {
   $('#menu-title').textContent = `@${name}`;
   $('#menu-body').dataset.uid = id; $('#menu-body').dataset.name = name;
   $('#menu-body').innerHTML = `<button class="ghost" data-member-open="${esc(name)}">View profile</button>` + adminButtons({ id });
-  $('#menu').classList.add('open'); $('#menu-backdrop').classList.remove('hidden');
+  openSheet($('#menu'), $('#menu-backdrop'), $('#menu-body button'));
 }
-function closeMenu() { $('#menu').classList.remove('open'); $('#menu-backdrop').classList.add('hidden'); }
+function closeMenu() { closeSheet($('#menu'), $('#menu-backdrop')); }
+
+// Shows a one-time secret (a reset password) in a modal with a Copy button.
+function showSecret(title, value) {
+  const dlg = $('#secret');
+  $('#secret-title').textContent = title;
+  $('#secret-value').value = value;
+  dlg.showModal();
+  $('#secret-value').select();
+  return new Promise(resolve => dlg.addEventListener('close', () => { $('#secret-value').value = ''; resolve(); }, { once: true }));
+}
+$('#secret-copy').addEventListener('click', async () => {
+  try { await navigator.clipboard.writeText($('#secret-value').value); toast('Copied'); }
+  catch { $('#secret-value').select(); toast('Select the password and copy it'); }
+});
 $('#menu-backdrop').addEventListener('click', closeMenu);
 $('#menu-close').addEventListener('click', closeMenu);
 $('#menu-body').addEventListener('click', e => {

@@ -1,10 +1,16 @@
 {
   "name": "ten",
   "version": "1.0.0",
+  "private": true,
   "description": "Ten — a tiny TikTok-style video app for 10 people",
   "main": "server.js",
   "scripts": {
-    "start": "node server.js"
+    "start": "node server.js",
+    "test": "node --test test/*.test.js",
+    "lint": "eslint .",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "vendor": "esbuild node_modules/@vercel/blob/dist/client.js --bundle --format=esm --platform=browser --minify --legal-comments=eof --banner:js=\"// @vercel/blob client (Apache-2.0), bundled by 'npm run vendor'. Do not edit.\" --outfile=public/vendor/blob-client.js"
   },
   "engines": {
     "node": ">=20"
@@ -14,5 +20,13 @@
     "@vercel/blob": "^2.9.0",
     "express": "^4.21.2",
     "multer": "^2.0.0"
+  },
+  "devDependencies": {
+    "@eslint/js": "^9.17.0",
+    "esbuild": "^0.24.2",
+    "eslint": "^9.17.0",
+    "eslint-config-prettier": "^9.1.0",
+    "globals": "^15.14.0",
+    "prettier": "^3.4.2"
   }
 }
