@@ -359,7 +359,7 @@ async function loadProfile(username) {
     ${state.me.isAdmin ? '<button class="ghost" data-go="admin">🛡️ Admin</button>' : ''}
     <button class="ghost" id="edit-bio">Edit bio</button>
     <button class="ghost" id="logout">Log out</button>
-    <button class="ghost danger" id="delete-account">Delete account</button>`
+    ${state.me.isAdmin ? '' : '<button class="ghost danger" id="delete-account">Delete account</button>'}`
     : state.me.isAdmin ? `<div class="admin-bar" data-uid="${u.id}" data-name="${esc(u.username)}">
         <span class="admin-label">🛡️ Admin</span>${adminButtons(u)}</div>` : '';
   const likes = videos.reduce((n, v) => n + v.likes, 0);

@@ -39,7 +39,7 @@ The available actions are:
 - **Delete a member.** This removes their account, videos (including the video files), likes and comments, and frees their seat.
 - **Remove any video or comment.** These appear in the feed as **🛡️ Remove** and **Remove (admin)**.
 
-Every admin action is checked on the server. The admin can't rename their own account (because that would remove admin access), and can't delete it from the panel.
+Every admin action is checked on the server. The admin can't rename or delete their own account, because admin rights come from the name. To hand over admin, set `ADMIN_USERNAME` to another member's username. Once anyone has joined, nobody can register the `ADMIN_USERNAME` name (in any letter case), so it can't be claimed by an invitee. The only exception is a brand-new install with no members yet, where the first person to sign up may use it.
 
 ## Tech
 
