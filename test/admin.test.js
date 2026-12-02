@@ -56,6 +56,12 @@ test('rename validation', async () => {
   assert.equal((await admin.patch('/api/admin/users/99999', { bio: 'x' })).status, 404);
 });
 
+test('rename with a non-string username is a 400, not a 500', async () => {
+  assert.equal((await admin.patch(`/api/admin/users/${bob.id}`, { username: ['bobby'] })).status, 400);
+  assert.equal((await admin.patch(`/api/admin/users/${bob.id}`, { username: { a: 1 } })).status, 400);
+  assert.equal((await admin.patch(`/api/admin/users/${bob.id}`, { username: 12345 })).status, 400);
+});
+
 test('reset password: new password works, old one and sessions die', async () => {
   const r = await admin.patch(`/api/admin/users/${bob.id}`, { resetPassword: true });
   assert.match(r.json.newPassword, /^[a-z2-9]{10}$/);
