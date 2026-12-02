@@ -102,6 +102,13 @@ test('expired sessions are ignored', async () => {
   assert.equal((await c.get('/api/me')).json.user, null);
 });
 
+test('a malformed cookie is treated as logged out, not a server error', async () => {
+  const c = t.client();
+  const r = await c.get('/api/me', { Cookie: 'sid=%E0%A4%A' });
+  assert.equal(r.status, 200);
+  assert.equal(r.json.user, null);
+});
+
 test('profile: list members, update bio, bio is capped', async () => {
   const c = await t.member('ivy');
   const r = await c.patch('/api/me', { bio: 'x'.repeat(500) });
