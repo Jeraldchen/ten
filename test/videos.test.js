@@ -94,6 +94,11 @@ test('deleting a video removes its likes and comments', async () => {
   assert.equal(await n('comments'), 0);
 });
 
+test('a repeated ?user= parameter is a 400, not a server error', async () => {
+  const r = await alice.get('/api/videos?user=alice&user=bob');
+  assert.equal(r.status, 400);
+});
+
 test('oversize upload gives a 413 JSON error', async () => {
   // Cheap trigger of the error handler: a fileSize limit is 100 MB, so just
   // check the handler's shape via malformed JSON (-> 500 JSON, not HTML).
