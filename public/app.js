@@ -81,6 +81,7 @@ $('#auth-form').addEventListener('submit', async e => {
 });
 
 async function start() {
+  state.config ??= await fetch('/api/config').then(r => r.json());
   const { user } = await fetch('/api/me').then(r => r.json());
   if (!user) return showAuth();
   state.me = user;
@@ -264,27 +265,56 @@ fileInput.addEventListener('change', () => {
   p.src = URL.createObjectURL(file); p.classList.remove('hidden'); p.play();
   $('#drop-text').classList.add('hidden');
 });
-$('#upload-form').addEventListener('submit', e => {
+// Local mode: send the file to our server (XHR, not fetch, so we get progress).
+function uploadToServer(form, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', '/api/videos');
+    xhr.upload.onprogress = ev => { if (ev.lengthComputable) onProgress((ev.loaded / ev.total) * 100); };
+    xhr.onload = () => {
+      let data = {}; try { data = JSON.parse(xhr.responseText); } catch {}
+      xhr.status === 200 ? resolve(data) : reject(new Error(data.error || 'Upload failed'));
+    };
+    xhr.onerror = () => reject(new Error('Network error'));
+    xhr.send(new FormData(form));
+  });
+}
+// Vercel mode: upload straight to Vercel Blob, then save the post.
+async function uploadToBlob(file, caption, onProgress) {
+  const { upload } = await import('https://cdn.jsdelivr.net/npm/@vercel/blob@2.9.0/dist/client.js/+esm');
+  const ext = (file.name.match(/\.(mp4|webm|mov)$/i) || ['.mp4'])[0].toLowerCase();
+  const blob = await upload(`videos/${state.me.id}/clip${ext}`, file, {
+    access: 'public',
+    handleUploadUrl: '/api/blob-upload',
+    multipart: file.size > 20 * 1024 * 1024,
+    onUploadProgress: ({ percentage }) => onProgress(percentage),
+  });
+  return api('/api/videos', { method: 'POST', body: { url: blob.url, caption } });
+}
+
+$('#upload-form').addEventListener('submit', async e => {
   e.preventDefault();
-  if (!fileInput.files[0]) return ($('#upload-error').textContent = 'Choose a video first');
+  const file = fileInput.files[0];
+  if (!file) return ($('#upload-error').textContent = 'Choose a video first');
+  if (file.size > state.config.maxVideoBytes) return ($('#upload-error').textContent = 'Video is over 100 MB');
   const btn = $('#upload-btn'), bar = $('#upload-progress');
-  btn.disabled = true; bar.classList.remove('hidden'); $('#upload-error').textContent = '';
-  // XHR (not fetch) so we can show upload progress
-  const xhr = new XMLHttpRequest();
-  xhr.open('POST', '/api/videos');
-  xhr.upload.onprogress = ev => { if (ev.lengthComputable) bar.value = (ev.loaded / ev.total) * 100; };
-  xhr.onload = () => {
-    btn.disabled = false; bar.classList.add('hidden'); bar.value = 0;
-    let data = {}; try { data = JSON.parse(xhr.responseText); } catch {}
-    if (xhr.status !== 200) return ($('#upload-error').textContent = data.error || 'Upload failed');
+  btn.disabled = true; bar.value = 0; bar.classList.remove('hidden'); $('#upload-error').textContent = '';
+  const onProgress = p => { bar.value = p; };
+  try {
+    const caption = e.target.caption.value;
+    const data = state.config.blob
+      ? await uploadToBlob(file, caption, onProgress)
+      : await uploadToServer(e.target, onProgress);
     e.target.reset();
     $('#preview').classList.add('hidden'); $('#preview').removeAttribute('src');
     $('#drop-text').classList.remove('hidden');
     toast('Posted!');
     go('feed', { focus: data.id });
-  };
-  xhr.onerror = () => { btn.disabled = false; $('#upload-error').textContent = 'Network error'; };
-  xhr.send(new FormData(e.target));
+  } catch (err) {
+    $('#upload-error').textContent = err.message;
+  } finally {
+    btn.disabled = false; bar.classList.add('hidden');
+  }
 });
 
 // ---------- profile ----------

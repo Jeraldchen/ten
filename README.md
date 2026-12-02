@@ -26,15 +26,17 @@ You can only edit or delete things you created. The server enforces this, not ju
 
 ## Tech
 
-- **Backend:** Node.js + Express
-- **Database:** SQLite through Node's built-in `node:sqlite` (no native build step). Data is stored in `ten.db`.
+- **Backend:** Node.js + Express (`server.js`; `api/index.js` is the Vercel entry point)
+- **Database:** SQLite via `@libsql/client`. Locally it's a file (`ten.db`); on Vercel it's [Turso](https://turso.tech) (hosted SQLite).
+- **Videos:** saved to `uploads/` locally; on Vercel the browser uploads them straight to [Vercel Blob](https://vercel.com/docs/vercel-blob) (100 MB limit)
 - **Auth:** usernames and passwords hashed with scrypt; sessions are random tokens stored in the DB and sent as an HttpOnly cookie
-- **Uploads:** multer, saved to `uploads/` (100 MB limit)
 - **Frontend:** plain HTML/CSS/JS in `public/`, no build step
+
+The same code runs in both places. It picks Turso when `TURSO_DATABASE_URL` is set and Vercel Blob when `BLOB_READ_WRITE_TOKEN` is set, so you don't need any accounts to run it locally.
 
 ## Run it
 
-Requires **Node 22.13+** (for built-in `node:sqlite`).
+Requires **Node 20+**.
 
 ```bash
 npm install
@@ -47,7 +49,9 @@ Open http://localhost:3000, choose **Join**, and enter the invite code.
 |---|---|---|
 | `INVITE_CODE` | `ten-friends` | Code needed to join. **Change it before you share the app.** |
 | `PORT` | `3000` | HTTP port |
-| `DB_PATH` | `./ten.db` | SQLite file location |
+| `DB_PATH` | `./ten.db` | SQLite file location (local mode) |
+| `TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN` | — | Use a Turso database instead of the local file |
+| `BLOB_READ_WRITE_TOKEN` | — | Store videos in Vercel Blob instead of `uploads/` |
 
 ## API
 
@@ -70,6 +74,15 @@ PATCH  /api/comments/:id        {body}
 DELETE /api/comments/:id
 ```
 
-## Deploying
+## Deploying to Vercel
 
-The app writes to a local SQLite file and an `uploads/` folder, so it needs a host with a **persistent disk**, such as Render (with a disk), Railway, Fly.io (with a volume), or a small VPS. Serverless hosts like Vercel or Cloudflare would need the database and file storage swapped out (e.g. Turso/D1 + R2/S3).
+1. In Vercel, choose **Add New → Project** and import this GitHub repo. Leave the build settings as they are, since `vercel.json` handles them.
+2. Open the project's **Storage** tab:
+   - **Create → Blob**, then connect it to the project. This adds `BLOB_READ_WRITE_TOKEN`.
+   - **Create → Turso** (from the Marketplace), then connect it. This adds `TURSO_DATABASE_URL` and `TURSO_AUTH_TOKEN`.
+3. In **Settings → Environment Variables**, add `INVITE_CODE` with your own secret code.
+4. Under **Deployments**, redeploy so the new variables take effect. The tables are created automatically on the first request.
+
+**Privacy note:** on Vercel, video files are stored in Blob at random, unguessable URLs. Only members can see the feed that lists them, but anyone who gets hold of an exact video URL can play it. In local mode, video files are behind the login.
+
+You can also host it anywhere with a persistent disk (Render, Railway, Fly.io, a VPS) using plain `npm start`, without setting any extra variables.
