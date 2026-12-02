@@ -115,6 +115,21 @@ progress { width: 100%; accent-color: var(--accent); }
 .comment-form { display: flex; gap: 8px; padding: 10px 16px calc(10px + env(safe-area-inset-bottom)); border-top: 1px solid var(--line); }
 .no-comments { color: var(--muted); text-align: center; padding: 30px 0; }
 
+/* Admin */
+.muted { color: var(--muted); font-size: 14px; font-weight: 400; }
+.back { margin-bottom: 12px; }
+.admin-card { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 16px; margin-bottom: 16px; display: grid; gap: 10px; }
+.row { display: flex; gap: 8px; }
+.row input { flex: 1; min-width: 0; }
+.admin-users { display: grid; gap: 10px; }
+.admin-user { display: grid; grid-template-columns: auto 1fr; gap: 6px 12px; align-items: center; padding: 10px 0; border-top: 1px solid var(--line); }
+.admin-user:first-child { border-top: 0; }
+.admin-user .avatar { width: 36px; height: 36px; font-size: 14px; grid-row: span 2; }
+.admin-user small { color: var(--muted); display: block; }
+.admin-user .actions { grid-column: 2; display: flex; gap: 6px; flex-wrap: wrap; }
+.admin-user .actions button { font-size: 13px; padding: 5px 10px; }
+.badge { background: var(--accent); color: #fff; border-radius: 6px; padding: 1px 6px; font-size: 11px; margin-left: 4px; vertical-align: middle; }
+
 .toast { position: fixed; left: 50%; top: 20px; transform: translate(-50%, -80px); background: #fff; color: #000;
   padding: 10px 16px; border-radius: 10px; font-weight: 600; transition: transform .25s; z-index: 20; max-width: 90vw; }
 .toast.show { transform: translate(-50%, 0); }

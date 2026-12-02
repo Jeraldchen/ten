@@ -67,6 +67,24 @@
     <div id="members" class="members"></div>
   </section>
 
+  <!-- Admin panel (only shown to ADMIN_USERNAME) -->
+  <section id="admin-screen" class="screen page hidden">
+    <button class="ghost back" data-go="profile">← Back</button>
+    <h2>Admin</h2>
+    <div class="admin-card">
+      <h3>Invite code</h3>
+      <p class="muted">New members need this to join. Changing it doesn’t affect people who already joined.</p>
+      <form id="invite-form" class="row">
+        <input name="code" minlength="4" maxlength="64" autocomplete="off" required>
+        <button class="primary">Save</button>
+      </form>
+    </div>
+    <div class="admin-card">
+      <h3>Members <span id="admin-count" class="muted"></span></h3>
+      <div id="admin-users" class="admin-users"></div>
+    </div>
+  </section>
+
   <!-- Bottom nav -->
   <nav id="nav" class="nav hidden">
     <button data-go="feed" class="active">🏠<span>Home</span></button>

@@ -13,7 +13,11 @@ const { createClient } = require('@libsql/client');
 const { del: deleteBlob, head: headBlob, issueSignedToken, presignUrl } = require('@vercel/blob');
 const { handleUploadPresigned } = require('@vercel/blob/client');
 
+// Starting invite code. Once the admin changes it in the app, the new code is
+// stored in the database and takes priority over this.
 const INVITE_CODE = process.env.INVITE_CODE || 'ten-friends';
+// The member with this username is the admin (case-insensitive). Unset = no admin.
+const ADMIN_USERNAME = (process.env.ADMIN_USERNAME || '').trim().toLowerCase();
 const MAX_USERS = 10;
 const MAX_VIDEO_BYTES = 100 * 1024 * 1024;
 const VIDEO_TYPES = ['video/mp4', 'video/webm', 'video/quicktime'];
@@ -59,6 +63,9 @@ const ready = db.batch([
     user_id INTEGER NOT NULL,
     video_id INTEGER NOT NULL,
     PRIMARY KEY (user_id, video_id))`,
+  `CREATE TABLE IF NOT EXISTS settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL)`,
   `CREATE TABLE IF NOT EXISTS comments (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     video_id INTEGER NOT NULL,
@@ -97,6 +104,12 @@ function clearSession(res) {
 }
 function requireAuth(req, res, next) {
   if (!req.user) return res.status(401).json({ error: 'Please log in' });
+  next();
+}
+const isAdmin = user => !!(user && ADMIN_USERNAME && user.username.toLowerCase() === ADMIN_USERNAME);
+function requireAdmin(req, res, next) {
+  if (!req.user) return res.status(401).json({ error: 'Please log in' });
+  if (!isAdmin(req.user)) return res.status(403).json({ error: 'Admins only' });
   next();
 }
 // Express 4 doesn't catch errors from async handlers; this forwards them.
@@ -159,14 +172,35 @@ if (!USE_BLOB) {
 }
 
 const USERNAME_RE = /^[a-zA-Z0-9_]{3,20}$/;
+const USERNAME_HINT = 'Username: 3–20 letters, numbers or _';
+
+async function getInviteCode() {
+  const row = await get("SELECT value FROM settings WHERE key = 'invite_code'");
+  return row ? row.value : INVITE_CODE;
+}
+
+// Removes a member and everything they made: videos (and their files), likes,
+// comments, and sessions. Frees their seat.
+async function deleteUser(id) {
+  const files = await all('SELECT filename FROM videos WHERE user_id = ?', [id]);
+  const mine = 'SELECT id FROM videos WHERE user_id = ?';
+  await db.batch([
+    { sql: `DELETE FROM likes WHERE user_id = ? OR video_id IN (${mine})`, args: [id, id] },
+    { sql: `DELETE FROM comments WHERE user_id = ? OR video_id IN (${mine})`, args: [id, id] },
+    { sql: 'DELETE FROM videos WHERE user_id = ?', args: [id] },
+    { sql: 'DELETE FROM sessions WHERE user_id = ?', args: [id] },
+    { sql: 'DELETE FROM users WHERE id = ?', args: [id] },
+  ], 'write');
+  await Promise.all(files.map(f => removeMedia(f.filename)));
+}
 
 app.get('/api/config', (_req, res) => res.json({ blob: USE_BLOB, blobAccess: BLOB_ACCESS, maxVideoBytes: MAX_VIDEO_BYTES }));
 
 // ----- Auth -----
 app.post('/api/register', h(async (req, res) => {
   const { username = '', password = '', invite = '' } = req.body || {};
-  if (invite !== INVITE_CODE) return res.status(403).json({ error: 'Wrong invite code' });
-  if (!USERNAME_RE.test(username)) return res.status(400).json({ error: 'Username: 3–20 letters, numbers or _' });
+  if (invite.trim() !== await getInviteCode()) return res.status(403).json({ error: 'Wrong invite code' });
+  if (!USERNAME_RE.test(username)) return res.status(400).json({ error: USERNAME_HINT });
   if (password.length < 6) return res.status(400).json({ error: 'Password must be at least 6 characters' });
   const { n } = await get('SELECT COUNT(*) AS n FROM users');
   if (n >= MAX_USERS) return res.status(403).json({ error: `Ten is full — all ${MAX_USERS} spots are taken` });
@@ -198,7 +232,7 @@ app.post('/api/logout', h(async (req, res) => {
 
 app.get('/api/me', h(async (req, res) => {
   const { n } = await get('SELECT COUNT(*) AS n FROM users');
-  res.json({ user: req.user, members: Number(n), maxMembers: MAX_USERS });
+  res.json({ user: req.user && { ...req.user, isAdmin: isAdmin(req.user) }, members: Number(n), maxMembers: MAX_USERS });
 }));
 
 // ----- Videos -----
@@ -275,10 +309,14 @@ h(async (req, res) => {
   res.json(await getVideo(req.user.id, Number(r.lastInsertRowid)));
 }));
 
-async function ownVideo(req, res) {
+// The owner can change their own video; with allowAdmin, the admin can too
+// (used for removing posts — the admin can delete but not rewrite captions).
+async function ownVideo(req, res, { allowAdmin = false } = {}) {
   const v = await get('SELECT * FROM videos WHERE id = ?', [req.params.id]);
   if (!v) { res.status(404).json({ error: 'Video not found' }); return null; }
-  if (Number(v.user_id) !== req.user.id) { res.status(403).json({ error: 'Not your video' }); return null; }
+  if (Number(v.user_id) !== req.user.id && !(allowAdmin && isAdmin(req.user))) {
+    res.status(403).json({ error: 'Not your video' }); return null;
+  }
   return v;
 }
 
@@ -290,7 +328,7 @@ app.patch('/api/videos/:id', requireAuth, h(async (req, res) => {
 }));
 
 app.delete('/api/videos/:id', requireAuth, h(async (req, res) => {
-  const v = await ownVideo(req, res); if (!v) return;
+  const v = await ownVideo(req, res, { allowAdmin: true }); if (!v) return;
   await db.batch([
     { sql: 'DELETE FROM likes WHERE video_id = ?', args: [v.id] },
     { sql: 'DELETE FROM comments WHERE video_id = ?', args: [v.id] },
@@ -329,10 +367,12 @@ app.post('/api/videos/:id/comments', requireAuth, h(async (req, res) => {
   const r = await run('INSERT INTO comments (video_id, user_id, body) VALUES (?, ?, ?)', [req.params.id, req.user.id, body]);
   res.json(await getComment(Number(r.lastInsertRowid)));
 }));
-async function ownComment(req, res) {
+async function ownComment(req, res, { allowAdmin = false } = {}) {
   const c = await get('SELECT * FROM comments WHERE id = ?', [req.params.id]);
   if (!c) { res.status(404).json({ error: 'Comment not found' }); return null; }
-  if (Number(c.user_id) !== req.user.id) { res.status(403).json({ error: 'Not your comment' }); return null; }
+  if (Number(c.user_id) !== req.user.id && !(allowAdmin && isAdmin(req.user))) {
+    res.status(403).json({ error: 'Not your comment' }); return null;
+  }
   return c;
 }
 app.patch('/api/comments/:id', requireAuth, h(async (req, res) => {
@@ -343,7 +383,7 @@ app.patch('/api/comments/:id', requireAuth, h(async (req, res) => {
   res.json(await getComment(c.id));
 }));
 app.delete('/api/comments/:id', requireAuth, h(async (req, res) => {
-  const c = await ownComment(req, res); if (!c) return;
+  const c = await ownComment(req, res, { allowAdmin: true }); if (!c) return;
   await run('DELETE FROM comments WHERE id = ?', [c.id]);
   res.json({ ok: true });
 }));
@@ -361,18 +401,78 @@ app.patch('/api/me', requireAuth, h(async (req, res) => {
   res.json({ ...req.user, bio });
 }));
 app.delete('/api/me', requireAuth, h(async (req, res) => {
-  const id = req.user.id;
-  const files = await all('SELECT filename FROM videos WHERE user_id = ?', [id]);
-  const mine = 'SELECT id FROM videos WHERE user_id = ?';
-  await db.batch([
-    { sql: `DELETE FROM likes WHERE user_id = ? OR video_id IN (${mine})`, args: [id, id] },
-    { sql: `DELETE FROM comments WHERE user_id = ? OR video_id IN (${mine})`, args: [id, id] },
-    { sql: 'DELETE FROM videos WHERE user_id = ?', args: [id] },
-    { sql: 'DELETE FROM sessions WHERE user_id = ?', args: [id] },
-    { sql: 'DELETE FROM users WHERE id = ?', args: [id] },
-  ], 'write');
-  await Promise.all(files.map(f => removeMedia(f.filename)));
+  await deleteUser(req.user.id);
   clearSession(res);
+  res.json({ ok: true });
+}));
+
+// ----- Admin -----
+app.get('/api/admin', requireAdmin, h(async (_req, res) => {
+  const users = await all(`SELECT u.id, u.username, u.bio, u.created_at,
+      (SELECT COUNT(*) FROM videos v WHERE v.user_id = u.id) AS videos,
+      (SELECT COUNT(*) FROM comments c WHERE c.user_id = u.id) AS comments
+    FROM users u ORDER BY u.id`);
+  res.json({
+    inviteCode: await getInviteCode(),
+    maxMembers: MAX_USERS,
+    users: users.map(u => ({ ...u, id: Number(u.id), videos: Number(u.videos), comments: Number(u.comments), isAdmin: isAdmin(u) })),
+  });
+}));
+
+app.put('/api/admin/invite', requireAdmin, h(async (req, res) => {
+  const code = String(req.body?.code ?? '').trim();
+  if (code.length < 4 || code.length > 64) return res.status(400).json({ error: 'Invite code must be 4–64 characters' });
+  await run(`INSERT INTO settings (key, value) VALUES ('invite_code', ?)
+    ON CONFLICT(key) DO UPDATE SET value = excluded.value`, [code]);
+  res.json({ inviteCode: code });
+}));
+
+async function targetUser(req, res) {
+  const u = await get('SELECT id, username FROM users WHERE id = ?', [req.params.id]);
+  if (!u) { res.status(404).json({ error: 'Member not found' }); return null; }
+  return { id: Number(u.id), username: u.username };
+}
+
+// Edit a member: { username } renames them, { bio } changes their bio,
+// { resetPassword: true } sets a new random password, logs them out
+// everywhere, and returns it once so the admin can pass it on.
+app.patch('/api/admin/users/:id', requireAdmin, h(async (req, res) => {
+  const u = await targetUser(req, res); if (!u) return;
+  const { username, bio, resetPassword } = req.body || {};
+  const result = {};
+  if (username !== undefined && username !== u.username) {
+    if (!USERNAME_RE.test(username)) return res.status(400).json({ error: USERNAME_HINT });
+    // Admin status is tied to ADMIN_USERNAME, so renaming the admin would lock you out.
+    if (isAdmin(u)) return res.status(400).json({ error: 'Can’t rename the admin account (it would lose admin access). Change ADMIN_USERNAME first.' });
+    if (ADMIN_USERNAME && username.toLowerCase() === ADMIN_USERNAME)
+      return res.status(400).json({ error: 'That name is reserved for the admin' });
+    try { await run('UPDATE users SET username = ? WHERE id = ?', [username, u.id]); }
+    catch (e) {
+      if (String(e.message).includes('UNIQUE')) return res.status(409).json({ error: 'Username taken' });
+      throw e;
+    }
+    result.username = username;
+  }
+  if (bio !== undefined) {
+    result.bio = String(bio).slice(0, 160);
+    await run('UPDATE users SET bio = ? WHERE id = ?', [result.bio, u.id]);
+  }
+  if (resetPassword) {
+    // Easy to read aloud: no 0/O or 1/l/I.
+    const alphabet = 'abcdefghjkmnpqrstuvwxyz23456789';
+    result.newPassword = Array.from(crypto.randomBytes(10), b => alphabet[b % alphabet.length]).join('');
+    await db.batch([
+      { sql: 'UPDATE users SET password_hash = ? WHERE id = ?', args: [hashPassword(result.newPassword), u.id] },
+      { sql: 'DELETE FROM sessions WHERE user_id = ?', args: [u.id] },
+    ], 'write');
+  }
+  res.json({ id: u.id, ...result });
+}));
+
+app.delete('/api/admin/users/:id', requireAdmin, h(async (req, res) => {
+  const u = await targetUser(req, res); if (!u) return;
+  if (u.id === req.user.id) return res.status(400).json({ error: 'Use “Delete account” on your own profile to remove yourself' });
+  await deleteUser(u.id);
   res.json({ ok: true });
 }));
 
@@ -392,5 +492,6 @@ if (require.main === module) {
     console.log(`Ten is running at http://localhost:${PORT}`);
     console.log(`Database: ${process.env.TURSO_DATABASE_URL ? 'Turso' : 'local ten.db'} · Videos: ${USE_BLOB ? 'Vercel Blob' : 'local uploads/'}`);
     if (INVITE_CODE === 'ten-friends') console.log('Invite code: ten-friends (default — set INVITE_CODE to change)');
+    console.log(ADMIN_USERNAME ? `Admin: ${ADMIN_USERNAME}` : 'No admin (set ADMIN_USERNAME to enable the admin panel)');
   });
 }

@@ -24,6 +24,17 @@ Ten is a private feed for one small group: a friend group, a family, a team, a c
 
 You can only edit or delete things you created. The server enforces this, not just the UI.
 
+### Admin
+
+Set `ADMIN_USERNAME` to the username of an account you already own. That account gets a **🛡️ Admin** button on its profile, which opens a panel where you can:
+
+- **Change the invite code.** The new code is saved in the database and takes effect immediately, with no redeploy. `INVITE_CODE` is only the starting value.
+- **Rename a member, edit their bio, or reset their password.** A reset creates a random password that's shown once and logs that member out everywhere.
+- **Delete a member.** This removes their account, videos (including the video files), likes and comments, and frees their seat.
+- **Remove any video or comment.** These appear in the feed as **🛡️ Remove** and **Remove (admin)**.
+
+Every admin action is checked on the server. The admin can't rename their own account (because that would remove admin access), and can't delete it from the panel.
+
 ## Tech
 
 - **Backend:** Node.js + Express (`server.js`; `api/index.js` is the Vercel entry point)
@@ -47,7 +58,8 @@ Open http://localhost:3000, choose **Join**, and enter the invite code.
 
 | Env var | Default | Purpose |
 |---|---|---|
-| `INVITE_CODE` | `ten-friends` | Code needed to join. **Change it before you share the app.** |
+| `INVITE_CODE` | `ten-friends` | Starting invite code. **Change it before you share the app.** The admin can change it later in the app. |
+| `ADMIN_USERNAME` | — | Username of the admin account (see **Admin** above) |
 | `PORT` | `3000` | HTTP port |
 | `DB_PATH` | `./ten.db` | SQLite file location (local mode) |
 | `TURSO_DATABASE_URL`, `TURSO_AUTH_TOKEN` | — | Use a Turso database instead of the local file |
@@ -81,7 +93,7 @@ DELETE /api/comments/:id
 2. Open the project's **Storage** tab:
    - **Create → Blob**, then connect it to the project. This adds `BLOB_STORE_ID`, and the app signs in to Blob with Vercel's built-in OIDC, so there's no token to copy.
    - **Create → Turso** (from the Marketplace), then connect it. This adds `TURSO_DATABASE_URL` and `TURSO_AUTH_TOKEN`.
-3. In **Settings → Environment Variables**, add `INVITE_CODE` with your own secret code.
+3. In **Settings → Environment Variables**, add `INVITE_CODE` with your own secret code. Once you've joined, also add `ADMIN_USERNAME` with your username.
 4. Under **Deployments**, redeploy so the new variables take effect. The tables are created automatically on the first request.
 
 **Privacy:** videos are stored in a private Blob store. Only logged-in members get playback links, and each link stops working after about 6 hours.
