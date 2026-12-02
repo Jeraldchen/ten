@@ -329,6 +329,8 @@ const shapeVideo = async v => ({
 const getVideo = async (viewerId, id) => shapeVideo(await get(`${VIDEO_SELECT} WHERE v.id = ?`, [viewerId, id]));
 
 app.get('/api/videos', requireAuth, h(async (req, res) => {
+  // ?user=a&user=b (or ?user[x]=1) parses to a non-string; reject it rather than crash.
+  if (req.query.user !== undefined && typeof req.query.user !== 'string') return res.status(400).json({ error: 'Invalid user' });
   const rows = req.query.user
     ? await all(`${VIDEO_SELECT} WHERE u.username = ? ORDER BY v.id DESC`, [req.user.id, req.query.user])
     : await all(`${VIDEO_SELECT} ORDER BY v.id DESC`, [req.user.id]);
