@@ -523,7 +523,7 @@ app.patch('/api/admin/users/:id', requireAdmin, h(async (req, res) => {
   const { username, bio, resetPassword } = req.body || {};
   const result = {};
   if (username !== undefined && username !== u.username) {
-    if (!USERNAME_RE.test(username)) return res.status(400).json({ error: USERNAME_HINT });
+    if (typeof username !== 'string' || !USERNAME_RE.test(username)) return res.status(400).json({ error: USERNAME_HINT });
     // Admin status is tied to ADMIN_USERNAME, so renaming the admin would lock you out.
     if (isAdmin(u)) return res.status(400).json({ error: 'Can’t rename the admin account (it would lose admin access). Change ADMIN_USERNAME first.' });
     if (ADMIN_USERNAME && username.toLowerCase() === ADMIN_USERNAME)
