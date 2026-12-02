@@ -126,14 +126,19 @@ const loginByIp = rateLimiter({ max: 30, windowMs: 15 * MINUTE });
 const loginByUser = rateLimiter({ max: 10, windowMs: 15 * MINUTE });
 const registerByIp = rateLimiter({ max: 10, windowMs: 60 * MINUTE });
 const registerByUser = rateLimiter({ max: 10, windowMs: 60 * MINUTE });
-// Checks every limiter (so each one counts the attempt) and sends a 429 if any
-// is over its limit. Returns true when the request was rejected.
+// Checks the limiters in order (per-IP first) and sends a 429 at the first one
+// that is over its limit, without counting the attempt in the later ones (so a
+// blocked IP can't keep filling memory with new usernames). Returns true when
+// the request was rejected.
 function tooMany(res, checks) {
-  const wait = Math.max(...checks.map(([limiter, key]) => limiter.hit(key)));
-  if (!wait) return false;
-  res.setHeader('Retry-After', String(wait));
-  res.status(429).json({ error: `Too many attempts. Please wait ${Math.ceil(wait / 60)} min and try again.` });
-  return true;
+  for (const [limiter, key] of checks) {
+    const wait = limiter.hit(key);
+    if (!wait) continue;
+    res.setHeader('Retry-After', String(wait));
+    res.status(429).json({ error: `Too many attempts. Please wait ${Math.ceil(wait / 60)} min and try again.` });
+    return true;
+  }
+  return false;
 }
 const userKey = name => String(name).trim().toLowerCase().slice(0, 64);
 

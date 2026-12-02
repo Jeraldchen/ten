@@ -93,7 +93,7 @@ PATCH  /api/comments/:id        {body}
 DELETE /api/comments/:id
 ```
 
-**Rate limits:** login allows 30 attempts per IP and 10 per username every 15 minutes (a successful login clears the username's count). Joining allows 10 attempts per IP and per username every hour. Over the limit, the API answers `429` with a `Retry-After` header. Counts are kept in memory, so they reset on restart, and on Vercel each running instance counts separately: the limit is best effort, not exact.
+**Rate limits:** login allows 30 attempts per IP and 10 per username every 15 minutes (a successful login clears the username's count). Joining allows 10 attempts per IP and per username every hour. Over the limit, the API answers `429` with a `Retry-After` header. Counts are kept in memory, so they reset on restart, and on Vercel each running instance counts separately: the limit is best effort, not exact. A side effect of the per-username limit is that someone who keeps guessing a member's password can lock that member out for up to 15 minutes. The client IP is read from Vercel's proxy header only on Vercel; behind another reverse proxy every visitor shares the proxy's IP for the per-IP limit.
 
 ## Deploying to Vercel
 
