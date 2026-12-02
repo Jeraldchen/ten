@@ -2,4 +2,7 @@ node_modules
 uploads
 *.db
 *.db-*
-ten-test-clip.mp4
+# Personal/test videos kept in the project folder (the repo is public)
+*.mp4
+*.mov
+*.webm
