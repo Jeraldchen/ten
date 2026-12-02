@@ -202,6 +202,13 @@ app.post('/api/register', h(async (req, res) => {
   if (invite.trim() !== await getInviteCode()) return res.status(403).json({ error: 'Wrong invite code' });
   if (!USERNAME_RE.test(username)) return res.status(400).json({ error: USERNAME_HINT });
   if (password.length < 6) return res.status(400).json({ error: 'Password must be at least 6 characters' });
+  // Admin rights come from the name, so only the very first member may sign up
+  // with ADMIN_USERNAME (the owner on a fresh install). After that the admin
+  // must be an existing account, or anyone with the invite could claim it.
+  if (ADMIN_USERNAME && username.toLowerCase() === ADMIN_USERNAME) {
+    const { n } = await get('SELECT COUNT(*) AS n FROM users');
+    if (Number(n) > 0) return res.status(400).json({ error: 'That name is reserved for the admin' });
+  }
   try {
     // Check the cap and insert in one statement, so parallel sign-ups can't
     // all see "9 members" and each get in.
@@ -403,6 +410,9 @@ app.patch('/api/me', requireAuth, h(async (req, res) => {
   res.json({ ...req.user, bio });
 }));
 app.delete('/api/me', requireAuth, h(async (req, res) => {
+  // Deleting the admin would free the admin name for anyone to register.
+  if (isAdmin(req.user))
+    return res.status(400).json({ error: 'The admin account can’t be deleted. Change ADMIN_USERNAME to another member first.' });
   await deleteUser(req.user.id);
   clearSession(res);
   res.json({ ok: true });
@@ -473,7 +483,7 @@ app.patch('/api/admin/users/:id', requireAdmin, h(async (req, res) => {
 
 app.delete('/api/admin/users/:id', requireAdmin, h(async (req, res) => {
   const u = await targetUser(req, res); if (!u) return;
-  if (u.id === req.user.id) return res.status(400).json({ error: 'Use “Delete account” on your own profile to remove yourself' });
+  if (u.id === req.user.id) return res.status(400).json({ error: 'The admin account can’t be deleted. Change ADMIN_USERNAME to another member first.' });
   await deleteUser(u.id);
   res.json({ ok: true });
 }));
