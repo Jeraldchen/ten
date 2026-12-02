@@ -4,7 +4,8 @@
   "description": "Ten — a tiny TikTok-style video app for 10 people",
   "main": "server.js",
   "scripts": {
-    "start": "node server.js"
+    "start": "node server.js",
+    "test": "node --test --experimental-test-coverage "test/*.test.js""
   },
   "engines": {
     "node": ">=20"
